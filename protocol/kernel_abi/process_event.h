@@ -1,5 +1,5 @@
 
-// SPDX-License-Identifier: BSD-2-Clause
+/* SPDX-License-Identifier: BSD-2-Clause */
 
 #ifndef TIMEMACHINE_PROCESS_EVENT_H
 #define TIMEMACHINE_PROCESS_EVENT_H

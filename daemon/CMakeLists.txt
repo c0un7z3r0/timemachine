@@ -1,6 +1,8 @@
 
 # SPDX-License-Identifier: BSD-2-Clause
 
+find_package(Threads REQUIRED)
+
 add_bpf_skeleton(
     process
     "${PROJECT_SOURCE_DIR}/bpf/probes/process.bpf.c"
@@ -8,6 +10,11 @@ add_bpf_skeleton(
 
 add_executable(
     timemachined
+    src/recorder/flight_recorder.cpp
+    src/recorder/chunk_pool.cpp
+    src/recorder/chunked_flight_recorder.cpp
+    src/collector/process_collector.cpp
+    src/storage/storage_worker.cpp
     src/main.cpp
 )
 
@@ -19,6 +26,7 @@ add_dependencies(
 target_include_directories(
     timemachined
     PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${PROJECT_SOURCE_DIR}/protocol/kernel_abi"
 )
 
@@ -32,6 +40,21 @@ target_link_libraries(
     timemachined
     PRIVATE
         PkgConfig::LIBBPF
+        Threads::Threads
+)
+
+set(
+    TIMEMACHINE_CPU_ARCH
+    #"x86-64"
+    "native"
+    CACHE STRING
+    "Target CPU architecture for the daemon"
+)
+
+target_compile_options(
+    timemachined
+    PRIVATE
+        "-march=${TIMEMACHINE_CPU_ARCH}"
 )
 
 target_compile_options(

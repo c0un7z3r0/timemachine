@@ -1,5 +1,5 @@
 
-// SPDX-License-Identifier: BSD-2-Clause OR GPL-2.0-only
+/* SPDX-License-Identifier: BSD-2-Clause OR GPL-2.0-only */
 
 #ifndef TIMEMACHINE_COMMON_BPF_H
 #define TIMEMACHINE_COMMON_BPF_H

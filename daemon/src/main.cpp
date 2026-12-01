@@ -1,41 +1,38 @@
 
 // SPDX-License-Identifier: BSD-2-Clause
 
-#include <bpf/bpf.h>
-#include <bpf/libbpf.h>
-
+#include "timemachine/storage/snapshot_mailbox.hpp"
+#include "timemachine/storage/storage_worker.hpp"
+#include "timemachine/collector/process_collector.hpp"
+#include "timemachine/recorder/flight_recorder.hpp"
+#include "timemachine/recorder/chunked_flight_recorder.hpp"
 #include "process_event.h"
-#include "process.skel.h"
 
+#include <optional>
+#include <exception>
 #include <cerrno>
+#include <cinttypes>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <csignal>
-#include <cinttypes>
-#include <memory>
 #include <string_view>
-#include <type_traits>
-#include <vector>
+
+#include <pthread.h>
 
 namespace {
 
-static_assert(sizeof(process_event) == 64);
-static_assert(alignof(process_event) == 8);
-static_assert(sizeof(process_stats) == 16);
+using timemachine::CollectorStatistics;
+using timemachine::ProcessCollector;
 
-static_assert(
-    std::is_standard_layout_v<process_event>
-);
+using timemachine::FlightRecorder;
+using timemachine::RecorderStatistics;
+using timemachine::ChunkedFlightRecorder;
 
-static_assert(
-    std::is_trivially_copyable_v<process_event>
-);
-
-static_assert(
-    offsetof(process_event, comm) == 48
-);
+using timemachine::MailboxState;
+using timemachine::SnapshotMailbox;
+using timemachine::StorageWorker;
 
 volatile std::sig_atomic_t stop_requested = 0;
 
@@ -44,61 +41,144 @@ void handle_signal(int) noexcept
     stop_requested = 1;
 }
 
-struct CollectorState {
-    std::uint64_t received = 0;
-    std::uint64_t malformed = 0;
+volatile std::sig_atomic_t snapshot_requested = 0;
 
-    bool print_events = false;
-};
+void handle_snapshot_signal(int) noexcept
+{
+    snapshot_requested = 1;
+}
 
-using ProcessSkeleton = std::unique_ptr<
-    process_bpf,
-    decltype(&process_bpf__destroy)
->;
+bool install_signal_handlers() noexcept
+{
+    struct sigaction snapshot_action{};
 
-using RingBuffer = std::unique_ptr<
-    ring_buffer,
-    decltype(&ring_buffer__free)
->;
+    snapshot_action.sa_handler =
+        handle_snapshot_signal;
+    
+    if (sigemptyset(&snapshot_action.sa_mask) < 0) {
+        return false;
+    }
+    
+    if (sigaction(
+            SIGUSR1,
+            &snapshot_action,
+            nullptr
+        ) < 0) {
+        return false;
+    }
 
-[[nodiscard]]
+    struct sigaction action {};
+
+    action.sa_handler = handle_signal;
+
+    if (sigemptyset(&action.sa_mask) < 0) {
+        return false;
+    }
+
+    return sigaction(SIGINT, &action, nullptr) == 0
+        && sigaction(SIGTERM, &action, nullptr) == 0;
+}
+
+int mask_control_signals(int how) noexcept
+{
+    sigset_t signals;
+
+    sigemptyset(&signals);
+
+    sigaddset(&signals, SIGINT);
+    sigaddset(&signals, SIGTERM);
+    sigaddset(&signals, SIGUSR1);
+
+    return pthread_sigmask(
+        how,
+        &signals,
+        nullptr
+    );
+}
+
+bool take_snapshot_request() noexcept
+{
+    if (snapshot_requested == 0) {
+        return false;
+    }
+
+    sigset_t signals;
+    sigset_t previous;
+
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGUSR1);
+
+    if (pthread_sigmask(
+            SIG_BLOCK,
+            &signals,
+            &previous
+        ) != 0) {
+        return false;
+    }
+
+    const bool requested =
+        snapshot_requested != 0;
+
+    snapshot_requested = 0;
+
+    if (pthread_sigmask(
+            SIG_SETMASK,
+            &previous,
+            nullptr
+        ) != 0) {
+        std::terminate();
+    }
+
+    return requested;
+}
+
 const char* event_name(__u16 type) noexcept
 {
     switch (type) {
-        case PROCESS_EVENT_FORK:
-            return "FORK";
+    case PROCESS_EVENT_FORK:
+        return "FORK";
 
-        case PROCESS_EVENT_EXEC:
-            return "EXEC";
+    case PROCESS_EVENT_EXEC:
+        return "EXEC";
 
-        case PROCESS_EVENT_EXIT:
-            return "EXIT";
+    case PROCESS_EVENT_EXIT:
+        return "EXIT";
 
-        default:
-            return "UNKNOWN";
+    default:
+        return "UNKNOWN";
     }
 }
 
-int handle_event(
+void record_event(
     void* context,
-    void* data,
-    std::size_t size
+    const void* data,
+    std::size_t
 ) noexcept
 {
-    auto& state =
-        *static_cast<CollectorState*>(context);
+    auto& recorder =
+        *static_cast<FlightRecorder*>(context);
 
-    if (size != sizeof(process_event)) {
-        ++state.malformed;
-        return 0;
-    }
+    recorder.append(data);
+}
 
-    ++state.received;
+void record_chunked_event(
+    void* context,
+    const void* data,
+    std::size_t
+) noexcept
+{
+    auto& recorder =
+        *static_cast<ChunkedFlightRecorder*>(context);
 
-    if (!state.print_events) {
-        return 0;
-    }
+    recorder.append(data);
+}
 
+void print_event(
+    void*,
+    const void* data,
+    std::size_t
+) noexcept
+{
     process_event event;
 
     std::memcpy(
@@ -106,7 +186,6 @@ int handle_event(
         data,
         sizeof(event)
     );
-
 
     std::printf(
         "%-5s "
@@ -119,249 +198,479 @@ int handle_event(
         "cpu=%u "
         "data=%u "
         "comm=%.*s\n",
-    
         event_name(event.type),
-    
         static_cast<std::uint64_t>(
             event.timestamp_ns
         ),
-    
         static_cast<std::uint64_t>(
             event.start_time_ns
         ),
-    
         static_cast<std::uint64_t>(
             event.cgroup_id
         ),
-    
         event.tid,
         event.tgid,
         event.parent_tid,
         event.cpu,
         event.data,
-    
         static_cast<int>(sizeof(event.comm)),
         event.comm
     );
-
-    return 0;
 }
 
-[[nodiscard]]
-bool print_statistics(
-    int map_fd,
-    const CollectorState& state
-)
+void print_error(
+    const char* operation,
+    int error
+) noexcept
 {
-    const int cpu_count =
-        libbpf_num_possible_cpus();
-
-    if (cpu_count <= 0) {
-        std::fprintf(
-            stderr,
-            "Cannot determine possible CPUs\n"
-        );
-
-        return false;
-    }
-
-    std::vector<process_stats> per_cpu(
-        static_cast<std::size_t>(cpu_count)
+    std::fprintf(
+        stderr,
+        "%s: %s (%d)\n",
+        operation,
+        std::strerror(-error),
+        error
     );
+}
 
-    const __u32 key = 0;
+void print_statistics(
+    const CollectorStatistics& stats
+) noexcept
+{
+    const auto total =
+        stats.submitted + stats.dropped;
 
-    if (bpf_map_lookup_elem(
-            map_fd,
-            &key,
-            per_cpu.data()
-        ) != 0) {
-
-        std::perror("bpf_map_lookup_elem");
-
-        return false;
-    }
-
-    std::uint64_t submitted = 0;
-    std::uint64_t dropped = 0;
-
-    for (const auto& counters : per_cpu) {
-        submitted += counters.submitted;
-        dropped += counters.dropped;
-    }
+    const double drop_rate =
+        total == 0
+            ? 0.0
+            : 100.0
+                * static_cast<double>(stats.dropped)
+                / static_cast<double>(total);
 
     std::printf(
         "\n=== Collector statistics ===\n"
-        "Submitted:  %" PRIu64 "\n"
-        "Dropped:    %" PRIu64 "\n"
-        "Received:   %" PRIu64 "\n"
-        "Malformed:  %" PRIu64 "\n",
-
-        submitted,
-        dropped,
-        state.received,
-        state.malformed
+        "Submitted : %" PRIu64 "\n"
+        "Dropped   : %" PRIu64 "\n"
+        "Received  : %" PRIu64 "\n"
+        "Malformed : %" PRIu64 "\n"
+        "Drop rate : %.6f%%\n",
+        stats.submitted,
+        stats.dropped,
+        stats.received,
+        stats.malformed,
+        drop_rate
     );
 
-    const auto total = submitted + dropped;
-
-    if (total != 0) {
-        const double loss_rate =
-            100.0 *
-            static_cast<double>(dropped) /
-            static_cast<double>(total);
-
-        std::printf(
-            "Kernel drop rate: %.6f%%\n",
-            loss_rate
+    if (stats.submitted !=
+        stats.received + stats.malformed) {
+        std::fprintf(
+            stderr,
+            "Warning: event accounting mismatch\n"
         );
     }
+}
 
-    return true;
+void print_recorder_statistics(
+    const FlightRecorder& recorder
+) noexcept
+{
+    const auto stats = recorder.statistics();
+    const auto history = recorder.view();
+
+    std::printf(
+        "\n=== Flight Recorder statistics ===\n"
+        "Capacity    : %zu events\n"
+        "Memory      : %zu bytes\n"
+        "Written     : %" PRIu64 "\n"
+        "Retained    : %" PRIu64 "\n"
+        "Overwritten : %" PRIu64 "\n"
+        "First span  : %zu events\n"
+        "Second span : %zu events\n",
+        stats.capacity,
+        stats.memory_bytes,
+        stats.written,
+        stats.retained,
+        stats.overwritten,
+        history.first.size(),
+        history.second.size()
+    );
+}
+
+void print_chunked_statistics(
+    const ChunkedFlightRecorder& recorder
+) noexcept
+{
+    const auto stats = recorder.statistics();
+
+    std::printf(
+        "\n=== Chunked Recorder statistics ===\n"
+        "Written            : %" PRIu64 "\n"
+        "Retained           : %" PRIu64 "\n"
+        "Overwritten        : %" PRIu64 "\n"
+        "Recorder drops     : %" PRIu64 "\n"
+        "Chunk rotations    : %" PRIu64 "\n"
+        "Snapshots created  : %" PRIu64 "\n"
+        "Snapshots rejected : %" PRIu64 "\n"
+        "History chunks     : %zu\n"
+        "Pool capacity      : %zu\n"
+        "Pool available     : %zu\n"
+        "Pool memory        : %zu bytes\n",
+        stats.written,
+        stats.retained,
+        stats.overwritten,
+        stats.dropped,
+        stats.rotations,
+        stats.snapshots_created,
+        stats.snapshots_rejected,
+        stats.history_chunks,
+        stats.pool_capacity,
+        stats.pool_available,
+        stats.memory_bytes
+    );
+}
+
+void complete_snapshot(
+    ChunkedFlightRecorder& recorder,
+    SnapshotMailbox& mailbox
+) noexcept
+{
+    if (mailbox.state() != MailboxState::Completed) {
+        return;
+    }
+
+    const auto result = mailbox.result();
+
+    recorder.release(
+        mailbox.completed_snapshot()
+    );
+
+    mailbox.recycle();
+
+    std::printf(
+        "Snapshot completed: "
+        "events=%" PRIu64 " "
+        "bytes=%" PRIu64 " "
+        "checksum=%016" PRIx64 " "
+        "error=%d\n",
+        result.events,
+        result.bytes,
+        result.checksum,
+        result.error
+    );
+
+    std::fflush(stdout);
 }
 
 } // namespace
 
 int main(int argc, char** argv)
 {
-    CollectorState state{};
-
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view arg{argv[i]};
-
-        if (arg == "--print") {
-            state.print_events = true;
+    enum class Mode {
+        Record,
+        Chunked,
+        CountOnly,
+        Print
+    };
+    
+    Mode mode = Mode::Record;
+    
+    if (argc > 2) {
+        std::fprintf(
+            stderr,
+            "Usage: %s [--count-only | --print]\n",
+            argv[0]
+        );
+        return 1;
+    }
+    
+    if (argc == 2) {
+        const std::string_view arg{argv[1]};
+    
+        if (arg == "--count-only") {
+            mode = Mode::CountOnly;
+        } else if (arg == "--print") {
+            mode = Mode::Print;
+        } else if (arg == "--chunked") {
+            mode = Mode::Chunked;
         } else {
             std::fprintf(
                 stderr,
-                "Unknown argument: %s\n"
-                "Usage: timemachined [--print]\n",
-                argv[i]
+                "Usage: %s [--count-only | --print]\n",
+                argv[0]
             );
+            return 1;
+        }
+    }
+
+    if (!install_signal_handlers()) {
+        std::perror("sigaction");
+        return 1;
+    }
+
+    std::optional<FlightRecorder> recorder;
+    std::optional<ChunkedFlightRecorder> chunked_recorder;
+
+    ProcessCollector::EventCallback callback = nullptr;
+    void* context = nullptr;
+    
+    switch (mode) {
+    case Mode::Record:
+        try {
+            recorder.emplace(
+                FlightRecorder::default_memory_bytes
+            );
+        } catch (const std::exception& error) {
+            std::fprintf(
+                stderr,
+                "Flight Recorder initialization: %s\n",
+                error.what()
+            );
+            return 1;
+        }
+    
+        callback = &record_event;
+        context = &recorder.value();
+        break;
+
+    case Mode::Chunked:
+        try {
+            chunked_recorder.emplace();
+        } catch (const std::exception& error) {
+            std::fprintf(
+                stderr,
+                "Chunked Recorder initialization: %s\n",
+                error.what()
+            );
+    
+            return 1;
+        }
+    
+        callback = &record_chunked_event;
+        context = &chunked_recorder.value();
+    
+        break;
+    
+    case Mode::Print:
+        callback = &print_event;
+        break;
+    
+    case Mode::CountOnly:
+        break;
+    }
+    
+    ProcessCollector collector{
+        callback,
+        context
+    };
+
+    const int start_result = collector.start();
+
+    if (start_result < 0) {
+        print_error(
+            "Collector start",
+            start_result
+        );
+
+        return 1;
+    }
+
+    SnapshotMailbox mailbox;
+
+    std::optional<StorageWorker> storage;
+
+    if (chunked_recorder) {
+        const int mask_result =
+            mask_control_signals(SIG_BLOCK);
+
+        if (mask_result != 0) {
+            print_error("Signal mask", -mask_result);
+            (void)collector.stop();
+            return 1;
+        }
+
+        try {
+            storage.emplace(
+                *chunked_recorder,
+                mailbox
+            );
+        } catch (const std::exception& error) {
+            std::fprintf(
+                stderr,
+                "Storage Worker: %s\n",
+                error.what()
+            );
+
+            (void)mask_control_signals(SIG_UNBLOCK);
+            (void)collector.stop();
+
+            return 1;
+        }
+
+        if (mask_control_signals(SIG_UNBLOCK) != 0) {
+            mailbox.stop();
+            storage->join();
+
+            (void)collector.stop();
 
             return 1;
         }
     }
 
-    struct sigaction action{};
-
-    action.sa_handler = handle_signal;
-
-    sigemptyset(&action.sa_mask);
-
-    if (sigaction(SIGINT, &action, nullptr) < 0 ||
-        sigaction(SIGTERM, &action, nullptr) < 0) {
-
-        std::perror("sigaction");
-        return 1;
-    }
-
-    ProcessSkeleton skeleton{
-        process_bpf__open_and_load(),
-        &process_bpf__destroy
-    };
-
-    if (!skeleton) {
-        std::fprintf(
-            stderr,
-            "Failed to open/load BPF skeleton\n"
-        );
-
-        return 1;
-    }
-
-    RingBuffer ring{
-        ring_buffer__new(
-            bpf_map__fd(skeleton->maps.events),
-            handle_event,
-            &state,
-            nullptr
-        ),
-        &ring_buffer__free
-    };
-
-    if (!ring) {
-        std::fprintf(
-            stderr,
-            "Failed to initialize ring buffer\n"
-        );
-
-        return 1;
-    }
-
-    const int attach_result =
-        process_bpf__attach(skeleton.get());
-
-    if (attach_result < 0) {
-        std::fprintf(
-            stderr,
-            "BPF attach failed: %s\n",
-            std::strerror(-attach_result)
-        );
-
-        return 1;
-    }
+    const char* mode_name =
+        mode == Mode::Record    ? "record" :
+        mode == Mode::Chunked   ? "chunked" :
+        mode == Mode::Print     ? "print" :
+                                  "count-only";
 
     std::printf(
-        "Time Machine: process monitor started\n"
-        "Mode: %s\n"
-        "Press Ctrl+C to stop\n",
-
-        state.print_events
-            ? "debug output"
-            : "count-only"
+        "Time Machine collector started (%s)\n",
+        mode_name
     );
+
+    std::fflush(stdout);
 
     bool success = true;
 
     while (!stop_requested) {
-        const int result =
-            ring_buffer__poll(ring.get(), 250);
-
-        if (result == -EINTR) {
-            continue;
-        }
-
-        if (result < 0) {
-            std::fprintf(
-                stderr,
-                "Ring buffer poll failed: %s\n",
-                std::strerror(-result)
-            );
-
+        const int result = collector.poll(250);
+    
+        if (result < 0 && result != -EINTR) {
+            print_error("Collector poll", result);
             success = false;
             break;
         }
+    
+        if (chunked_recorder) {
+            complete_snapshot(
+                *chunked_recorder,
+                mailbox
+            );
+    
+            if (take_snapshot_request()) {
+                if (mailbox.state() == MailboxState::Idle
+                    && chunked_recorder->capture(
+                        mailbox.writable_snapshot()
+                    )) {
+    
+                    mailbox.publish();
+    
+                    std::printf("Snapshot published\n");
+                } else {
+                    std::fprintf(
+                        stderr,
+                        "Snapshot request rejected\n"
+                    );
+                }
+            }
+        }
     }
 
-    // Stop producing new events before draining.
-    process_bpf__detach(skeleton.get());
+    const int stop_result = collector.stop();
 
-    // Consume pending records.
-    for (;;) {
-        const int result =
-            ring_buffer__consume(ring.get());
+    if (stop_result < 0) {
+        print_error(
+            "Collector stop",
+            stop_result
+        );
 
-        if (result < 0) {
+        success = false;
+    }
+
+    if (storage) {
+        mailbox.wait_for_completion();
+    
+        complete_snapshot(
+            *chunked_recorder,
+            mailbox
+        );
+    
+        mailbox.stop();
+    
+        storage->join();
+    }
+
+    CollectorStatistics stats{};
+
+    const int stats_result =
+        collector.statistics(stats);
+
+    if (stats_result < 0) {
+        print_error(
+            "Collector statistics",
+            stats_result
+        );
+
+        success = false;
+    } else {
+        print_statistics(stats);
+    }
+
+    if (recorder) {
+        print_recorder_statistics(*recorder);
+    
+        if (stats_result == 0 &&
+            recorder->statistics().written != stats.received) {
             std::fprintf(
                 stderr,
-                "Ring buffer drain failed: %s\n",
-                std::strerror(-result)
+                "Warning: recorder accounting mismatch\n"
             );
-
+    
             success = false;
-            break;
-        }
-
-        if (result == 0) {
-            break;
         }
     }
 
-    const bool stats_ok = print_statistics(
-        bpf_map__fd(skeleton->maps.stats),
-        state
-    );
+    if (chunked_recorder) {
+        // Временное >
+        timemachine::RecorderSnapshot snapshot;
 
-    return success && stats_ok ? 0 : 1;
+        if (chunked_recorder->capture(snapshot)) {
+            std::uint64_t counted_events = 0;
+
+            for (const auto id : snapshot.chunks()) {
+                const auto& chunk =
+                    chunked_recorder->chunk(id);
+
+                counted_events += chunk.view().size();
+            }
+
+            std::printf(
+                "\n=== Snapshot ===\n"
+                "Chunks         : %zu\n"
+                "Events         : %" PRIu64 "\n"
+                "Counted events : %" PRIu64 "\n"
+                "First sequence : %" PRIu64 "\n"
+                "End sequence   : %" PRIu64 "\n",
+                snapshot.chunks().size(),
+                snapshot.event_count(),
+                counted_events,
+                snapshot.first_sequence(),
+                snapshot.end_sequence()
+            );
+
+            if (counted_events != snapshot.event_count()) {
+                std::fprintf(stderr, "Snapshot size mismatch\n");
+                success = false;
+            }
+
+            chunked_recorder->release(snapshot);
+        }
+        // Временное <
+        print_chunked_statistics(*chunked_recorder);
+    
+        const auto recorder_stats =
+            chunked_recorder->statistics();
+    
+        if (stats_result == 0 &&
+            recorder_stats.written +
+            recorder_stats.dropped != stats.received) {
+    
+            std::fprintf(
+                stderr,
+                "Warning: chunked recorder accounting mismatch\n"
+            );
+    
+            success = false;
+        }
+    }
+
+    return success ? 0 : 1;
 }

@@ -25,3 +25,5 @@ if(TIMEMACHINE_BUILD_DAEMON)
     include(cmake/BPF.cmake)
     add_subdirectory(daemon)
 endif()
+
+add_subdirectory(workloads)
