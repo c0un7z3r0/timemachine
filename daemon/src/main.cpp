@@ -107,28 +107,39 @@ int handle_event(
         sizeof(event)
     );
 
+
     std::printf(
         "%-5s "
         "ts=%" PRIu64 " "
+        "start=%" PRIu64 " "
+        "cgroup=%" PRIu64 " "
         "tid=%u "
         "tgid=%u "
         "parent=%u "
         "cpu=%u "
         "data=%u "
         "comm=%.*s\n",
-
+    
         event_name(event.type),
-
+    
         static_cast<std::uint64_t>(
             event.timestamp_ns
         ),
-
+    
+        static_cast<std::uint64_t>(
+            event.start_time_ns
+        ),
+    
+        static_cast<std::uint64_t>(
+            event.cgroup_id
+        ),
+    
         event.tid,
         event.tgid,
         event.parent_tid,
         event.cpu,
         event.data,
-
+    
         static_cast<int>(sizeof(event.comm)),
         event.comm
     );

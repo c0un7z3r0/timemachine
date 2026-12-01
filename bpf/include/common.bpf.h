@@ -22,4 +22,10 @@ _Static_assert(
     "Invalid process stats ABI"
 );
 
+_Static_assert(
+    sizeof(((struct task_struct *)0)->comm) ==
+    sizeof(((struct process_event *)0)->comm),
+    "Task comm size mismatch"
+);
+
 #endif

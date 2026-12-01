@@ -43,24 +43,25 @@ int emit_process_event(
         );
 
     if (!event) {
-        if (counters)
-            __sync_fetch_and_add(
-                &counters->dropped, 1
+        if (counters) {
+            __atomic_fetch_add(
+                &counters->dropped,
+                1,
+                __ATOMIC_RELAXED
             );
+        }
 
         return 0;
     }
 
     event->timestamp_ns = bpf_ktime_get_ns();
 
-    event->start_time_ns =
-        BPF_CORE_READ(task, start_time);
+    event->start_time_ns = task->start_time;
 
-    event->cgroup_id =
-        bpf_get_current_cgroup_id();
+    event->cgroup_id = bpf_get_current_cgroup_id();
 
-    event->tid = BPF_CORE_READ(task, pid);
-    event->tgid = BPF_CORE_READ(task, tgid);
+    event->tid = task->pid;
+    event->tgid = task->tgid;
 
     event->parent_tid = parent_tid;
     event->cpu = bpf_get_smp_processor_id();
@@ -69,20 +70,21 @@ int emit_process_event(
     event->flags = 0;
     event->data = data;
 
-    __builtin_memset(
-        event->comm, 0, sizeof(event->comm)
-    );
-
-    BPF_CORE_READ_STR_INTO(
-        &event->comm, task, comm
+    __builtin_memcpy(
+        event->comm,
+        task->comm,
+        sizeof(event->comm)
     );
 
     bpf_ringbuf_submit(event, 0);
 
-    if (counters)
-        __sync_fetch_and_add(
-            &counters->submitted, 1
+    if (counters) {
+        __atomic_fetch_add(
+            &counters->submitted,
+            1,
+            __ATOMIC_RELAXED
         );
+    }
 
     return 0;
 }
@@ -96,7 +98,7 @@ int BPF_PROG(
 {
     return emit_process_event(
         child,
-        BPF_CORE_READ(parent, pid),
+        parent->pid,
         PROCESS_EVENT_FORK,
         0
     );
@@ -128,7 +130,7 @@ int BPF_PROG(
         task,
         BPF_CORE_READ(task, real_parent, pid),
         PROCESS_EVENT_EXIT,
-        (__u32)BPF_CORE_READ(task, exit_code)
+        (__u32)task->exit_code
     );
 }
 
