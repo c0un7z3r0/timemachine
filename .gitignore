@@ -1,6 +1,9 @@
 # Created by https://www.toptal.com/developers/gitignore/api/rust,c,c++
 # Edit at https://www.toptal.com/developers/gitignore?templates=rust,c,c++
 
+# Build directory
+build/
+
 ### C ###
 # Prerequisites
 *.d

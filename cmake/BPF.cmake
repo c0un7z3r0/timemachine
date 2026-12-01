@@ -1,66 +1,121 @@
-find_program(CLANG_EXECUTABLE clang REQUIRED)
-find_program(BPFTOOL_EXECUTABLE bpftool REQUIRED)
+
+# SPDX-License-Identifier: BSD-2-Clause
+
+find_program(BPF_CLANG NAMES clang REQUIRED)
+find_program(BPFTOOL NAMES bpftool REQUIRED)
+
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(LIBBPF REQUIRED IMPORTED_TARGET libbpf)
 
-# Определение архитектуры для макроса __TARGET_ARCH_<arch>
-execute_process(
-    COMMAND uname -m
-    OUTPUT_VARIABLE UNAME_M
-    OUTPUT_STRIP_TRAILING_WHITESPACE
+pkg_check_modules(
+    LIBBPF REQUIRED IMPORTED_TARGET libbpf
 )
-if(UNAME_M STREQUAL "x86_64")
-    set(BPF_TARGET_ARCH "x86")
-elseif(UNAME_M STREQUAL "aarch64")
-    set(BPF_TARGET_ARCH "arm64")
-else()
-    set(BPF_TARGET_ARCH "${UNAME_M}")
-endif()
 
-function(build_bpf_probes)
-    cmake_parse_arguments(BPF "" "TARGET;SOURCE_DIR;OUT_DIR" "PROBES;INCLUDE_DIRS" ${ARGN})
+set(
+    BPF_VMLINUX_BTF
+    "/sys/kernel/btf/vmlinux"
+    CACHE FILEPATH
+    "Kernel BTF used to generate vmlinux.h"
+)
 
-    file(MAKE_DIRECTORY "${BPF_OUT_DIR}")
-    set(SKEL_HEADERS "")
+set(
+    BPF_GENERATED_DIR
+    "${CMAKE_BINARY_DIR}/generated/bpf"
+)
 
-    set(INC_FLAGS "")
-    foreach(DIR ${BPF_INCLUDE_DIRS})
-        list(APPEND INC_FLAGS "-I${DIR}")
-    endforeach()
+file(MAKE_DIRECTORY "${BPF_GENERATED_DIR}")
 
-    foreach(PROBE ${BPF_PROBES})
-        set(SRC_FILE "${BPF_SOURCE_DIR}/${PROBE}.bpf.c")
-        set(OBJ_FILE "${BPF_OUT_DIR}/${PROBE}.bpf.o")
-        set(SKEL_FILE "${BPF_OUT_DIR}/${PROBE}.skel.h")
+add_custom_command(
+    OUTPUT "${BPF_GENERATED_DIR}/vmlinux.h"
 
-        # Шаг 1: Компиляция BPF байткода
-        add_custom_command(
-            OUTPUT "${OBJ_FILE}"
-            COMMAND ${CLANG_EXECUTABLE}
-                -g -O2 -target bpf
-                -D__TARGET_ARCH_${BPF_TARGET_ARCH}
-                ${INC_FLAGS}
-                -c "${SRC_FILE}"
-                -o "${OBJ_FILE}"
-            DEPENDS "${SRC_FILE}"
-            COMMENT "[eBPF] Компиляция ${PROBE}.bpf.c"
-        )
+    COMMAND /bin/sh -c
+        "\"${BPFTOOL}\" btf dump file \"${BPF_VMLINUX_BTF}\" format c > \"${BPF_GENERATED_DIR}/vmlinux.h.tmp\""
 
-        # Шаг 2: Генерация скелетона через bpftool
-        add_custom_command(
-            OUTPUT "${SKEL_FILE}"
-            COMMAND ${BPFTOOL_EXECUTABLE} gen skeleton "${OBJ_FILE}" > "${SKEL_FILE}"
-            DEPENDS "${OBJ_FILE}"
-            COMMENT "[eBPF] Генерация скелетона ${PROBE}.skel.h"
-        )
+    COMMAND "${CMAKE_COMMAND}" -E rename
+        "${BPF_GENERATED_DIR}/vmlinux.h.tmp"
+        "${BPF_GENERATED_DIR}/vmlinux.h"
 
-        list(APPEND SKEL_HEADERS "${SKEL_FILE}")
-    endforeach()
+    DEPENDS "${BPF_VMLINUX_BTF}"
 
-    # Интерфейсная цель для удобной привязки к демону
-    add_custom_target(${BPF_TARGET}_gen DEPENDS ${SKEL_HEADERS})
-    add_library(${BPF_TARGET} INTERFACE)
-    add_dependencies(${BPF_TARGET} ${BPF_TARGET}_gen)
-    target_include_directories(${BPF_TARGET} INTERFACE "${BPF_OUT_DIR}")
-    target_link_libraries(${BPF_TARGET} INTERFACE PkgConfig::LIBBPF elf z)
+    VERBATIM
+)
+
+add_custom_target(
+    bpf_vmlinux
+    DEPENDS "${BPF_GENERATED_DIR}/vmlinux.h"
+)
+
+function(add_bpf_skeleton NAME SOURCE)
+    get_filename_component(
+        SOURCE "${SOURCE}" ABSOLUTE
+    )
+
+    set(
+        OBJECT
+        "${BPF_GENERATED_DIR}/${NAME}.bpf.o"
+    )
+
+    set(
+        SKELETON
+        "${BPF_GENERATED_DIR}/${NAME}.skel.h"
+    )
+
+    set(
+        DEPFILE
+        "${OBJECT}.d"
+    )
+
+    add_custom_command(
+        OUTPUT "${OBJECT}"
+    
+        COMMAND "${BPF_CLANG}"
+            -target bpfel
+            -D__TARGET_ARCH_x86
+            -O2
+            -g
+            -Wall
+            -Wextra
+            -Wno-unused-parameter
+            -I "${BPF_GENERATED_DIR}"
+            -I "${PROJECT_SOURCE_DIR}/bpf/include"
+            -I "${PROJECT_SOURCE_DIR}/protocol/kernel_abi"
+            -MD
+            -MF "${DEPFILE}"
+            -c "${SOURCE}"
+            -o "${OBJECT}"
+    
+        DEPENDS
+            "${SOURCE}"
+            "${BPF_GENERATED_DIR}/vmlinux.h"
+    
+        DEPFILE "${DEPFILE}"
+    
+        COMMENT "Compiling ${NAME}.bpf.o"
+    
+        VERBATIM
+    )
+
+    add_custom_command(
+        OUTPUT "${SKELETON}"
+
+        COMMAND /bin/sh -c
+            "\"${BPFTOOL}\" gen skeleton \"${OBJECT}\" > \"${SKELETON}.tmp\""
+
+        COMMAND "${CMAKE_COMMAND}" -E rename
+            "${SKELETON}.tmp"
+            "${SKELETON}"
+
+        DEPENDS "${OBJECT}"
+
+        VERBATIM
+    )
+
+    add_custom_target(
+        ${NAME}_skeleton
+        DEPENDS "${SKELETON}"
+    )
+
+    add_dependencies(
+        ${NAME}_skeleton
+        bpf_vmlinux
+    )
 endfunction()
