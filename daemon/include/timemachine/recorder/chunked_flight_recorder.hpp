@@ -8,8 +8,8 @@
 #pragma once
 
 #include "timemachine/recorder/chunk_pool.hpp"
-#include "timemachine/recorder/recorder_snapshot.hpp"
 #include "timemachine/recorder/incident_snapshot.hpp"
+#include "timemachine/recorder/recorder_snapshot.hpp"
 
 #include <array>
 #include <cstddef>
@@ -190,13 +190,6 @@ public:
     ) noexcept;
 
 private:
-    [[nodiscard]]
-    bool rotate() noexcept;
-
-    void evict_oldest() noexcept;
-
-    void seal_active() noexcept;
-
     /**
      * @brief Retain a sealed chunk in the post-history segment.
      *
@@ -208,11 +201,12 @@ private:
     /// Seal the active chunk, removing it if it is empty.
     void seal_nonempty_active() noexcept;
 
-    /// Descriptor retained until Storage completion.
-    IncidentSnapshot* outstanding_incident_{};
+    [[nodiscard]]
+    bool rotate() noexcept;
 
-    /// Non-null only while post-incident capture is enabled.
-    IncidentSnapshot* capturing_incident_{};
+    void evict_oldest() noexcept;
+
+    void seal_active() noexcept;
 
     ChunkPool pool_;
 
@@ -228,6 +222,8 @@ private:
     ChunkId active_id_{invalid_chunk_id};
 
     RecorderSnapshot* outstanding_snapshot_{};
+    IncidentSnapshot* outstanding_incident_{};
+    IncidentSnapshot* capturing_incident_{};
 
     std::uint64_t written_{};
     std::uint64_t overwritten_{};
