@@ -1,6 +1,10 @@
 
 /* SPDX-License-Identifier: BSD-2-Clause */
 
+/** @file
+ * Fixed-record circular history used as the single-thread performance baseline.
+ */
+
 #pragma once
 
 #include "process_event.h"
@@ -13,6 +17,7 @@
 
 namespace timemachine {
 
+/// One aligned event per slot; alignment is a target-specific layout choice.
 struct alignas(64) RecorderSlot {
     process_event event;
 };
@@ -20,6 +25,7 @@ struct alignas(64) RecorderSlot {
 static_assert(sizeof(RecorderSlot) == 64);
 static_assert(alignof(RecorderSlot) == 64);
 
+/// Written = retained + overwritten; eviction is normal retention behavior.
 struct RecorderStatistics {
     std::uint64_t written{};
     std::uint64_t retained{};
@@ -28,6 +34,8 @@ struct RecorderStatistics {
     std::size_t memory_bytes{};
 };
 
+/// Borrowed spans in ingestion order, not necessarily timestamp order.
+/// Sequence interval is half-open; no ownership or immutability is transferred.
 struct RecorderView {
     std::span<const RecorderSlot> first;
     std::span<const RecorderSlot> second;
@@ -48,11 +56,14 @@ struct RecorderView {
     }
 };
 
+/// Single-owner bounded ring. No concurrent append/read is supported.
 class FlightRecorder final {
 public:
     static constexpr std::size_t default_memory_bytes =
         64ULL * 1024 * 1024;
 
+    /// Allocate at startup; round budget down to a power-of-two slot count.
+    /// Throws for a budget smaller than one slot or allocation failure.
     explicit FlightRecorder(
         std::size_t memory_bytes = default_memory_bytes
     );
@@ -67,6 +78,8 @@ public:
 
     // Precondition:
     // data points to a validated process_event payload.
+    /// Copy one validated record, overwriting the oldest slot when full.
+    /// No allocation or synchronization; source must not overlap destination.
     void append(const void* data) noexcept
     {
         const auto index =
@@ -84,6 +97,7 @@ public:
     [[nodiscard]]
     RecorderStatistics statistics() const noexcept;
 
+    /// Return a borrowed view; consume before further mutation or destruction.
     [[nodiscard]]
     RecorderView view() const noexcept;
 

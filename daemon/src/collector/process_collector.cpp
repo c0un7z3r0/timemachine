@@ -1,6 +1,10 @@
 
 /* SPDX-License-Identifier: BSD-2-Clause */
 
+/** @file
+ * RAII integration of generated libbpf skeleton and ring buffer consumer.
+ */
+
 #include "timemachine/collector/process_collector.hpp"
 
 #include <bpf/bpf.h>
@@ -20,6 +24,7 @@ namespace timemachine {
 
 namespace {
 
+/// Check native ABI layout before interpreting kernel payloads.
 static_assert(sizeof(process_event) == 64);
 static_assert(alignof(process_event) == 8);
 static_assert(sizeof(process_stats) == 16);
@@ -52,6 +57,8 @@ enum class CollectorState : std::uint8_t {
 
 } // namespace
 
+/// Keep generated headers private and callback context at a stable address.
+/// Member destruction order frees the ring before the skeleton.
 struct ProcessCollector::Impl {
     ProcessSkeleton skeleton{
         nullptr,
@@ -80,6 +87,7 @@ struct ProcessCollector::Impl {
     {
     }
 
+    /// libbpf owns the mapped record; validate size before forwarding without copying.
     static int handle_event(
         void* context,
         void* data,
@@ -137,6 +145,7 @@ int ProcessCollector::start() noexcept
         return -EALREADY;
     }
 
+    /// Stage resources locally so failed initialization unwinds automatically.
     ProcessSkeleton skeleton{
         process_bpf__open(),
         &process_bpf__destroy
@@ -160,6 +169,7 @@ int ProcessCollector::start() noexcept
         return events_fd;
     }
 
+    /// Prepare the consumer before attaching producers.
     RingBuffer ring{
         ring_buffer__new(
             events_fd,
@@ -181,6 +191,7 @@ int ProcessCollector::start() noexcept
         return attach_result;
     }
 
+    /// Commit ownership only after successful attachment.
     self.skeleton = std::move(skeleton);
     self.ring = std::move(ring);
 
@@ -217,6 +228,8 @@ int ProcessCollector::stop() noexcept
         return -EINVAL;
     }
 
+    /// Stop new attachments before draining. This is not an explicit proof
+    /// of quiescence for all in-flight kernel producers.
     process_bpf__detach(self.skeleton.get());
 
     self.state = CollectorState::Stopped;
@@ -247,6 +260,8 @@ int ProcessCollector::statistics(
         return -EINVAL;
     }
 
+    /// Per-CPU map lookup requires storage for possible CPUs, not just online CPUs.
+    /// The 16-byte value already satisfies the kernel eight-byte stride.
     const int cpu_count =
         libbpf_num_possible_cpus();
 

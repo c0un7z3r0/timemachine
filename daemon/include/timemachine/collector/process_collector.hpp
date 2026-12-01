@@ -1,6 +1,10 @@
 
 /* SPDX-License-Identifier: BSD-2-Clause */
 
+/** @file
+ * Single-owner libbpf lifecycle and borrowed event delivery interface.
+ */
+
 #pragma once
 
 #include <cstddef>
@@ -9,6 +13,8 @@
 
 namespace timemachine {
 
+/// Cumulative kernel submissions/reservation failures and userspace callback counts.
+/// Received counts size-valid records; malformed counts rejected payload sizes.
 struct CollectorStatistics {
     std::uint64_t submitted{};
     std::uint64_t dropped{};
@@ -16,19 +22,25 @@ struct CollectorStatistics {
     std::uint64_t malformed{};
 };
 
+/// Owns BPF resources; all operations must run on one owner thread.
+/// The callback context must outlive polling and explicit stop/drain.
 class ProcessCollector final {
 public:
+    /// Synchronous callback for size-valid payloads. Data is borrowed only for
+    /// the duration of the call; copy it to retain it. Null callback enables counting.
     using EventCallback = void (*)(
         void* context,
         const void* data,
         std::size_t size
     ) noexcept;
 
+    /// Construct without loading BPF; may allocate implementation storage.
     ProcessCollector(
         EventCallback callback,
         void* context
     );
 
+    /// Detach and release resources; does not promise to drain pending records.
     ~ProcessCollector();
 
     ProcessCollector(const ProcessCollector&) = delete;
@@ -41,15 +53,23 @@ public:
         ProcessCollector&&
     ) = delete;
 
+    /// Open, load, initialize consumer and attach. Returns zero or negative error.
+    /// A successfully started collector cannot be restarted.
     [[nodiscard]]
     int start() noexcept;
 
+    /// Consume available records, waiting up to timeout_ms for readiness.
+    /// Returns consumed count or negative error; callback processing can exceed timeout.
     [[nodiscard]]
     int poll(int timeout_ms) noexcept;
 
+    /// Detach and attempt to drain available records; zero or negative error.
+    /// Repeated stop after transition to Stopped is a no-op.
     [[nodiscard]]
     int stop() noexcept;
 
+    /// Aggregate per-CPU map values and local counters. May allocate; not a
+    /// coherent live snapshot. Output is assigned only on success.
     [[nodiscard]]
     int statistics(
         CollectorStatistics& result

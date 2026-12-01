@@ -1,6 +1,10 @@
 
 /* SPDX-License-Identifier: BSD-2-Clause */
 
+/** @file
+ * Capacity selection and chronological view construction for the fixed ring.
+ */
+
 #include "timemachine/recorder/flight_recorder.hpp"
 
 #include <algorithm>
@@ -39,6 +43,7 @@ std::size_t calculate_capacity(
         };
     }
 
+    /// Round down to honor the budget and enable mask-based wraparound.
     return std::bit_floor(requested_slots);
 }
 
@@ -87,6 +92,7 @@ RecorderView FlightRecorder::view() const noexcept
     const auto start_index =
         static_cast<std::size_t>(first_sequence) & mask_;
 
+    /// Split at the physical end of the array without copying any records.
     const auto first_count = std::min(
         retained,
         capacity_ - start_index

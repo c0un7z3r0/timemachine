@@ -1,6 +1,11 @@
 
 // SPDX-License-Identifier: BSD-2-Clause
 
+/** @file
+ * Daemon entry point: select recorder mode, own collector lifecycle,
+ * route manual signal triggers and coordinate worker shutdown.
+ */
+
 #include "timemachine/storage/snapshot_mailbox.hpp"
 #include "timemachine/storage/storage_worker.hpp"
 #include "timemachine/collector/process_collector.hpp"
@@ -34,6 +39,7 @@ using timemachine::MailboxState;
 using timemachine::SnapshotMailbox;
 using timemachine::StorageWorker;
 
+/// Signal handlers only set flags; recorder and I/O operations run outside handlers.
 volatile std::sig_atomic_t stop_requested = 0;
 
 void handle_signal(int) noexcept
@@ -79,6 +85,7 @@ bool install_signal_handlers() noexcept
         && sigaction(SIGTERM, &action, nullptr) == 0;
 }
 
+/// pthread_sigmask returns an error number directly, not negative errno.
 int mask_control_signals(int how) noexcept
 {
     sigset_t signals;
@@ -96,6 +103,8 @@ int mask_control_signals(int how) noexcept
     );
 }
 
+/// Consume a coalescing signal flag with SIGUSR1 temporarily blocked.
+/// Standard signals are not a reliable counted command queue.
 bool take_snapshot_request() noexcept
 {
     if (snapshot_requested == 0) {
@@ -149,6 +158,7 @@ const char* event_name(__u16 type) noexcept
     }
 }
 
+/// Hot-path adapter; Collector has already checked payload size.
 void record_event(
     void* context,
     const void* data,
@@ -161,6 +171,7 @@ void record_event(
     recorder.append(data);
 }
 
+/// Hot-path adapter for chunk storage; no mailbox access per event.
 void record_chunked_event(
     void* context,
     const void* data,
@@ -173,6 +184,7 @@ void record_chunked_event(
     recorder.append(data);
 }
 
+/// Diagnostic mode only: copy borrowed bytes and bound comm formatting.
 void print_event(
     void*,
     const void* data,
@@ -328,6 +340,7 @@ void print_chunked_statistics(
     );
 }
 
+/// Acquire completion before releasing pins; copy result before slot reuse.
 void complete_snapshot(
     ChunkedFlightRecorder& recorder,
     SnapshotMailbox& mailbox
@@ -406,6 +419,7 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    /// Allocate selected recorder before attaching BPF producers.
     std::optional<FlightRecorder> recorder;
     std::optional<ChunkedFlightRecorder> chunked_recorder;
 
@@ -477,6 +491,7 @@ int main(int argc, char** argv)
 
     std::optional<StorageWorker> storage;
 
+    /// Worker inherits blocked control signals; main handles them after unblocking.
     if (chunked_recorder) {
         const int mask_result =
             mask_control_signals(SIG_BLOCK);
@@ -526,10 +541,13 @@ int main(int argc, char** argv)
         mode_name
     );
 
+    /// Readiness must be visible when stdout is redirected by benchmark scripts.
     std::fflush(stdout);
 
     bool success = true;
 
+    /// Control work runs between polls, not per event. EINTR still permits
+    /// processing signal requests; sustained traffic may delay control handling.
     while (!stop_requested) {
         const int result = collector.poll(250);
     
@@ -575,6 +593,7 @@ int main(int argc, char** argv)
         success = false;
     }
 
+    /// Finish worker reads before releasing pins and destroying recorder memory.
     if (storage) {
         mailbox.wait_for_completion();
     
@@ -619,6 +638,7 @@ int main(int argc, char** argv)
     }
 
     if (chunked_recorder) {
+        /// Temporary synchronous shutdown diagnostic; also changes snapshot counters.
         // Временное >
         timemachine::RecorderSnapshot snapshot;
 

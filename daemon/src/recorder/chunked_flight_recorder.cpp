@@ -1,6 +1,10 @@
 
 /* SPDX-License-Identifier: BSD-2-Clause */
 
+/** @file
+ * History rotation, whole-chunk eviction and explicit snapshot pinning.
+ */
+
 #include "timemachine/recorder/chunked_flight_recorder.hpp"
 
 #include <bit>
@@ -23,6 +27,7 @@ std::size_t validate_configuration(
         };
     }
 
+    /// Reserve enough chunks for disjoint full history and one full snapshot.
     if (pool_capacity < history_capacity * 2) {
         throw std::invalid_argument{
             "Insufficient snapshot reserve"
@@ -54,12 +59,14 @@ ChunkedFlightRecorder::ChunkedFlightRecorder(
     (void)acquired;
 }
 
+/// Remove writer access without releasing the history reference.
 void ChunkedFlightRecorder::seal_active() noexcept
 {
     active_ = nullptr;
     active_id_ = invalid_chunk_id;
 }
 
+/// Remove oldest history reference; snapshot pins can keep the payload alive.
 void ChunkedFlightRecorder::evict_oldest() noexcept
 {
     assert(history_count_ > 0);
@@ -97,6 +104,7 @@ bool ChunkedFlightRecorder::rotate() noexcept
     active_id_ = id;
     active_ = &pool_.get(id);
 
+    /// Sequence numbers count successful writes, not attempted appends.
     active_->reset(written_);
 
     const auto tail =
@@ -139,6 +147,7 @@ bool ChunkedFlightRecorder::capture(
     snapshot.event_count_ = written_ - overwritten_;
     snapshot.end_sequence_ = written_;
 
+    /// Pin in logical order across physical history-ring wraparound.
     for (std::size_t i = 0; i < history_count_; ++i) {
         const auto index =
             (history_head_ + i) & history_mask_;
@@ -157,6 +166,7 @@ bool ChunkedFlightRecorder::capture(
 
     snapshot.valid_ = true;
 
+    /// Descriptor identity enforces the single-outstanding-snapshot contract.
     outstanding_snapshot_ = &snapshot;
 
     ++snapshots_created_;
@@ -171,6 +181,7 @@ void ChunkedFlightRecorder::release(
     assert(outstanding_snapshot_ == &snapshot);
     assert(snapshot.valid_);
 
+    /// Reader completion must happen-before these releases and subsequent reuse.
     for (const ChunkId id : snapshot.chunks()) {
         pool_.release(id);
     }

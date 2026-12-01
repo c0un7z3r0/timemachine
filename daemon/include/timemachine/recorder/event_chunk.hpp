@@ -1,6 +1,11 @@
 
 /* SPDX-License-Identifier: BSD-2-Clause */
 
+/** @file
+ * Fixed-capacity storage unit for chunk-based history.
+ * Metadata and records occupy separate 64-byte-aligned regions.
+ */
+
 #pragma once
 
 #include "process_event.h"
@@ -14,6 +19,7 @@
 
 namespace timemachine {
 
+/// Target layout assumption for the supported x86-64 machines.
 inline constexpr std::size_t cache_line_size = 64;
 
 inline constexpr std::size_t chunk_payload_bytes =
@@ -35,6 +41,7 @@ inline constexpr std::size_t records_per_chunk =
 
 static_assert(records_per_chunk == 4096);
 
+/// Sequence of first successful append and number of initialized records.
 struct alignas(cache_line_size) ChunkMetadata {
     std::uint64_t first_sequence;
     std::uint32_t count;
@@ -42,6 +49,8 @@ struct alignas(cache_line_size) ChunkMetadata {
 
 static_assert(sizeof(ChunkMetadata) == 64);
 
+/// Mutable only while exclusively assigned to the writer; sealed chunks
+/// remain immutable until all history and snapshot references are released.
 struct alignas(cache_line_size) EventChunk {
     ChunkMetadata metadata;
 
@@ -50,6 +59,8 @@ struct alignas(cache_line_size) EventChunk {
         records_per_chunk
     > records;
 
+    /// Begin a new logical lifetime without clearing stale payload bytes.
+    /// Requires exclusive ownership; only the initialized prefix is readable.
     void reset(std::uint64_t sequence) noexcept
     {
         metadata.first_sequence = sequence;
@@ -83,6 +94,7 @@ struct alignas(cache_line_size) EventChunk {
         ++metadata.count;
     }
 
+    /// Borrow initialized prefix; caller must preserve lifetime and immutability.
     [[nodiscard]]
     std::span<const ChunkRecord> view() const noexcept
     {
@@ -92,6 +104,7 @@ struct alignas(cache_line_size) EventChunk {
         };
     }
 
+    /// Exclusive end of the successful-write sequence interval.
     [[nodiscard]]
     std::uint64_t end_sequence() const noexcept
     {

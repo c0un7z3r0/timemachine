@@ -1,6 +1,10 @@
 
 /* SPDX-License-Identifier: BSD-2-Clause */
 
+/** @file
+ * Background snapshot validation worker; no persistent storage yet.
+ */
+
 #pragma once
 
 #include "timemachine/recorder/chunked_flight_recorder.hpp"
@@ -10,13 +14,17 @@
 
 namespace timemachine {
 
+/// Borrows recorder and mailbox, both of which must outlive the thread.
+/// Caller must complete outstanding work, stop mailbox and join before destruction.
 class StorageWorker final {
 public:
+    /// Start worker immediately; thread creation may throw.
     StorageWorker(
         const ChunkedFlightRecorder& recorder,
         SnapshotMailbox& mailbox
     );
 
+    /// Terminate if explicit shutdown/join was omitted.
     ~StorageWorker();
 
     StorageWorker(const StorageWorker&) = delete;
@@ -24,6 +32,7 @@ public:
         const StorageWorker&
     ) = delete;
 
+    /// Wait for thread exit; mailbox must have been stopped to guarantee progress.
     void join() noexcept;
 
 private:

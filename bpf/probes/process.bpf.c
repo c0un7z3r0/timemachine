@@ -1,8 +1,15 @@
 
 /* SPDX-License-Identifier: BSD-2-Clause OR GPL-2.0-only */
 
+/** @file
+ * BTF tracepoint probes for task lifecycle events.
+ * The kernel path reserves transport space, fills it directly and publishes it;
+ * there is no history retention or blocking userspace work here.
+ */
+
 #include "common.bpf.h"
 
+/// Shared MPSC transport capacity in bytes, not a history retention budget.
 #define RINGBUF_CAPACITY (4U * 1024U * 1024U)
 
 struct {
@@ -10,6 +17,7 @@ struct {
     __uint(max_entries, RINGBUF_CAPACITY);
 } events SEC(".maps");
 
+/// One counter pair per possible CPU avoids a shared global counter cache line.
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, 1);
@@ -17,6 +25,7 @@ struct {
     __type(value, struct process_stats);
 } stats SEC(".maps");
 
+/// Lookup may return NULL; event delivery must not depend on accounting.
 static __always_inline
 struct process_stats *get_stats(void)
 {
@@ -25,6 +34,8 @@ struct process_stats *get_stats(void)
     return bpf_map_lookup_elem(&stats, &key);
 }
 
+/// Emit one fixed-size record. Return zero even on transport exhaustion;
+/// failed reservations are counted rather than retried in the probe.
 static __always_inline
 int emit_process_event(
     struct task_struct *task,
@@ -42,6 +53,7 @@ int emit_process_event(
             0
         );
 
+    /// A full ring or other reservation failure must not block the observed task.
     if (!event) {
         if (counters) {
             __atomic_fetch_add(
@@ -54,10 +66,13 @@ int emit_process_event(
         return 0;
     }
 
+    /// Sample after reservation; timestamps need not match cross-CPU reservation order.
     event->timestamp_ns = bpf_ktime_get_ns();
 
+    /// Direct BTF field reads avoid helper-based copies for these scalar fields.
     event->start_time_ns = task->start_time;
 
+    /// This identifies the executing task, which on fork is not necessarily the child.
     event->cgroup_id = bpf_get_current_cgroup_id();
 
     event->tid = task->pid;
@@ -70,14 +85,19 @@ int emit_process_event(
     event->flags = 0;
     event->data = data;
 
+    /// Copy all 16 bytes, not a normalized C string; trailing bytes may be nonzero.
     __builtin_memcpy(
         event->comm,
         task->comm,
         sizeof(event->comm)
     );
 
+    /// Publish the initialized payload with default adaptive wakeup behavior.
+    /// The pointer must not be accessed after submission.
     bpf_ringbuf_submit(event, 0);
 
+    /// Relaxed accounting is independent of ring publication; atomic updates
+    /// avoid lost increments if execution nests on the same CPU.
     if (counters) {
         __atomic_fetch_add(
             &counters->submitted,
@@ -89,6 +109,7 @@ int emit_process_event(
     return 0;
 }
 
+/// Subject is the new task; parent_tid identifies the creator at this hook.
 SEC("tp_btf/sched_process_fork")
 int BPF_PROG(
     on_process_fork,
@@ -104,6 +125,7 @@ int BPF_PROG(
     );
 }
 
+/// Record the post-exec task and old PID, which may differ after de-threading.
 SEC("tp_btf/sched_process_exec")
 int BPF_PROG(
     on_process_exec,
@@ -120,6 +142,7 @@ int BPF_PROG(
     );
 }
 
+/// Record task exit, including individual threads, with raw kernel exit status.
 SEC("tp_btf/sched_process_exit")
 int BPF_PROG(
     on_process_exit,
@@ -134,4 +157,5 @@ int BPF_PROG(
     );
 }
 
+/// Kernel-recognized dual license declaration for BPF loading.
 char LICENSE[] SEC("license") = "Dual BSD/GPL";
