@@ -1,0 +1,5 @@
+add_library(tm_sanitizers INTERFACE)
+if(TM_ENABLE_SANITIZERS)
+    target_compile_options(tm_sanitizers INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(tm_sanitizers INTERFACE -fsanitize=address,undefined)
+endif()
