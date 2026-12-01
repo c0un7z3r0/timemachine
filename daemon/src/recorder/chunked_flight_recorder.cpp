@@ -2,7 +2,12 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 
 /** @file
- * History rotation, whole-chunk eviction and explicit snapshot pinning.
+ * @brief Bounded live history, snapshot pinning and incident retention.
+ *
+ * The Collector owns all mutations and pool reference accounting. Sealed
+ * chunks may be read by Storage after synchronized publication; their pins
+ * prevent recycling until reader completion. Incident bookkeeping runs at
+ * chunk boundaries rather than on the common per-event append path.
  */
 
 #include "timemachine/recorder/chunked_flight_recorder.hpp"
@@ -15,6 +20,11 @@ namespace timemachine {
 
 namespace {
 
+/**
+ * Validate the history ring and ordinary snapshot reserve before allocation.
+ * Incident admission checks its larger reserve separately, allowing smaller
+ * configurations to continue supporting ordinary snapshots.
+ */
 std::size_t validate_configuration(
     std::size_t history_capacity,
     std::size_t pool_capacity
@@ -27,7 +37,7 @@ std::size_t validate_configuration(
         };
     }
 
-    /// Reserve enough chunks for disjoint full history and one full snapshot.
+    // Reserve enough chunks for disjoint full history and one full snapshot.
     if (pool_capacity < history_capacity * 2) {
         throw std::invalid_argument{
             "Insufficient snapshot reserve"
@@ -52,6 +62,7 @@ ChunkedFlightRecorder::ChunkedFlightRecorder(
       history_capacity_{history_capacity},
       history_mask_{history_capacity - 1}
 {
+    // A validated, freshly allocated pool must supply the initial chunk.
     const bool acquired = rotate();
 
     assert(acquired);
@@ -62,15 +73,13 @@ ChunkedFlightRecorder::ChunkedFlightRecorder(
 /// Remove writer access without releasing the history reference.
 void ChunkedFlightRecorder::seal_active() noexcept
 {
-    // Incident bookkeeping belongs to the chunk boundary,
-    // keeping the per-event append path unchanged.
+    // Pin the completed payload before eviction can release its history reference.
     if (capturing_incident_ != nullptr
         && active_ != nullptr
         && !active_->empty()) {
-
         retain_post_chunk(active_id_);
     }
-
+    // No further writes are permitted through the active pointer.
     active_ = nullptr;
     active_id_ = invalid_chunk_id;
 }
@@ -98,6 +107,7 @@ void ChunkedFlightRecorder::evict_oldest() noexcept
 
 bool ChunkedFlightRecorder::rotate() noexcept
 {
+    // Seal before eviction so an incident can retain the outgoing writer chunk.
     seal_active();
 
     if (history_count_ == history_capacity_) {
@@ -113,7 +123,7 @@ bool ChunkedFlightRecorder::rotate() noexcept
     active_id_ = id;
     active_ = &pool_.get(id);
 
-    /// Sequence numbers count successful writes, not attempted appends.
+    // Sequence numbers count successful writes, not attempted appends.
     active_->reset(written_);
 
     const auto tail =
@@ -132,21 +142,23 @@ bool ChunkedFlightRecorder::capture(
     RecorderSnapshot& snapshot
 ) noexcept
 {
+    // Ordinary snapshots and incidents share the same bounded reserve.
     if (snapshot.valid_
         || outstanding_snapshot_ != nullptr
-        || written_ == overwritten_
-        || outstanding_incident_ != nullptr) {
+        || outstanding_incident_ != nullptr
+        || written_ == overwritten_) {
         ++snapshots_rejected_;
         return false;
     }
 
+    // Only nonempty immutable chunks belong to the published descriptor.
     seal_nonempty_active();
 
     snapshot.chunk_count_ = history_count_;
     snapshot.event_count_ = written_ - overwritten_;
     snapshot.end_sequence_ = written_;
 
-    /// Pin in logical order across physical history-ring wraparound.
+    // Pin in logical order across physical history-ring wraparound.
     for (std::size_t i = 0; i < history_count_; ++i) {
         const auto index =
             (history_head_ + i) & history_mask_;
@@ -165,7 +177,7 @@ bool ChunkedFlightRecorder::capture(
 
     snapshot.valid_ = true;
 
-    /// Descriptor identity enforces the single-outstanding-snapshot contract.
+    // Descriptor identity enforces the single-outstanding-snapshot contract.
     outstanding_snapshot_ = &snapshot;
 
     ++snapshots_created_;
@@ -180,7 +192,7 @@ void ChunkedFlightRecorder::release(
     assert(outstanding_snapshot_ == &snapshot);
     assert(snapshot.valid_);
 
-    /// Reader completion must happen-before these releases and subsequent reuse.
+    // Reader completion must happen-before these releases and subsequent reuse.
     for (const ChunkId id : snapshot.chunks()) {
         pool_.release(id);
     }
@@ -212,99 +224,175 @@ ChunkedFlightRecorder::statistics() const noexcept
     };
 }
 
+/**
+ * Retain a completed post-trigger chunk without copying its payload.
+ * The Collector owns both the descriptor and the non-atomic reference count.
+ */
 void ChunkedFlightRecorder::retain_post_chunk(ChunkId id) noexcept
 {
     assert(capturing_incident_ != nullptr);
+
     auto& segment = capturing_incident_->post_;
-    // A full incident must not prevent live recording.
-    if (segment.full()) { return; }
+
+    // A full incident must not prevent live recording. Later chunks remain
+    // part of live history but are not included in this incident.
+    if (segment.full()) {
+        return;
+    }
+
     const auto& chunk = pool_.get(id);
+
     assert(!chunk.empty());
+
     pool_.retain(id);
-    if (!segment.append(id, chunk.metadata.count)) { pool_.release(id); }
+
+    if (!segment.append(id, chunk.metadata.count)) {
+        // Defensive rollback: descriptor insertion must not leak a pin.
+        pool_.release(id);
+    }
 }
 
 void ChunkedFlightRecorder::seal_nonempty_active() noexcept
 {
     if (active_ != nullptr && active_->empty()) {
-        // Active is always the newest history entry.
+        // The active chunk is always the newest history entry. Removing an
+        // empty chunk changes neither the head nor the event counters.
         assert(history_count_ > 0);
+
         pool_.release(active_id_);
+
         --history_count_;
+
         active_ = nullptr;
         active_id_ = invalid_chunk_id;
+
         return;
     }
+
     seal_active();
 }
 
-bool ChunkedFlightRecorder::begin_incident(IncidentSnapshot& incident,
-                                           const IncidentMetadata& metadata) noexcept
+bool ChunkedFlightRecorder::begin_incident(
+    IncidentSnapshot& incident,
+    const IncidentMetadata& metadata
+) noexcept
 {
-    if (outstanding_incident_ != nullptr || outstanding_snapshot_ != nullptr
+    // Reject overlapping descriptors: the reserve is sized for one incident
+    // or one ordinary snapshot, not both simultaneously.
+    if (outstanding_incident_ != nullptr
+        || outstanding_snapshot_ != nullptr
         || incident.state_ != IncidentSnapshotState::Empty
-        || history_capacity_ > incident_segment_capacity) { return false; }
-    // Reserve disjoint live, pre and post history in the worst case.
-    if (pool_.capacity() < 2 * history_capacity_ + incident_segment_capacity) { return false; }
-    // Seal before enabling post retention to avoid duplicating the boundary chunk.
+        || history_capacity_ > incident_segment_capacity) {
+        return false;
+    }
+
+    // Worst case: live history, pre-history and post-history are disjoint.
+    // Admission must preserve enough capacity for independent live rotation.
+    if (pool_.capacity() < 2 * history_capacity_ + incident_segment_capacity) {
+        return false;
+    }
+
+    // Seal before enabling post retention to avoid duplicating the boundary
+    // chunk. The split follows collector ingestion order, not kernel time.
     seal_nonempty_active();
+
     incident.metadata_ = metadata;
+
     for (std::size_t i = 0; i < history_count_; ++i) {
         const ChunkId id = history_[(history_head_ + i) & history_mask_];
         const auto& chunk = pool_.get(id);
+
         assert(!chunk.empty());
+
         pool_.retain(id);
+
         if (!incident.pre_.append(id, chunk.metadata.count)) {
+            // Defensive rollback. Admission bounds the number of history
+            // chunks, so insertion should not fail under valid invariants.
+            // The active chunk may remain sealed, but no incident pins leak.
             pool_.release(id);
-            for (const ChunkId retained : incident.pre_.chunks()) { pool_.release(retained); }
+
+            for (const ChunkId retained : incident.pre_.chunks()) {
+                pool_.release(retained);
+            }
+
             incident.pre_.clear();
+
             return false;
         }
     }
+
     incident.state_ = IncidentSnapshotState::Capturing;
+
+    // Lifetime extends through storage completion; retention ends earlier.
     outstanding_incident_ = &incident;
     capturing_incident_ = &incident;
+
     return true;
 }
 
 bool ChunkedFlightRecorder::incident_capacity_reached() const noexcept
 {
-    return capturing_incident_ != nullptr && capturing_incident_->post_.full();
+    // Counts sealed chunks only. A full active chunk is not reflected here
+    // until rotation or explicit sealing retains it.
+    return capturing_incident_ != nullptr
+        && capturing_incident_->post_.full();
 }
 
 void ChunkedFlightRecorder::finish_incident_capture() noexcept
 {
     assert(capturing_incident_ != nullptr);
-    // Retain the final partial chunk if capacity permits.
+
+    // Retain the final partial chunk if capacity permits. Disable retention
+    // only after sealing so that the last eligible payload is included.
     seal_nonempty_active();
+
     capturing_incident_ = nullptr;
 }
 
-void ChunkedFlightRecorder::seal_incident(IncidentSnapshot& incident,
-                                          const IncidentMetadata& metadata) noexcept
+void ChunkedFlightRecorder::seal_incident(
+    IncidentSnapshot& incident,
+    const IncidentMetadata& metadata
+) noexcept
 {
     assert(outstanding_incident_ == &incident);
     assert(capturing_incident_ == nullptr);
     assert(incident.state_ == IncidentSnapshotState::Capturing);
     assert(metadata.pre_event_count == incident.pre_.event_count());
     assert(metadata.post_event_count == incident.post_.event_count());
+
     incident.metadata_ = metadata;
-    // Mailbox publication must precede concurrent reads.
+
+    // Sealing alone is not synchronization. The caller must publish through
+    // the mailbox before Storage reads the descriptor or retained payload.
     incident.state_ = IncidentSnapshotState::Sealed;
 }
 
-void ChunkedFlightRecorder::release_incident(IncidentSnapshot& incident) noexcept
+void ChunkedFlightRecorder::release_incident(
+    IncidentSnapshot& incident
+) noexcept
 {
     assert(outstanding_incident_ == &incident);
     assert(capturing_incident_ == nullptr);
     assert(incident.sealed());
-    // Reader completion must happen-before references are released.
-    for (const ChunkId id : incident.pre_.chunks()) { pool_.release(id); }
-    for (const ChunkId id : incident.post_.chunks()) { pool_.release(id); }
+
+    // Reader completion must happen-before releasing these pins. A chunk
+    // whose last reference is removed may immediately return to the writer.
+    for (const ChunkId id : incident.pre_.chunks()) {
+        pool_.release(id);
+    }
+
+    for (const ChunkId id : incident.post_.chunks()) {
+        pool_.release(id);
+    }
+
+    // Clear descriptors only after releasing their represented references.
+    // Live history references, if any, remain unaffected.
     incident.pre_.clear();
     incident.post_.clear();
     incident.metadata_ = {};
     incident.state_ = IncidentSnapshotState::Empty;
+
     outstanding_incident_ = nullptr;
 }
 
