@@ -15,6 +15,7 @@ add_executable(
     src/recorder/chunked_flight_recorder.cpp
     src/collector/process_collector.cpp
     src/storage/storage_worker.cpp
+    src/incident/incident_engine.cpp
     src/main.cpp
 )
 
@@ -66,3 +67,7 @@ target_compile_options(
         -Wconversion
         -Wshadow
 )
+
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()

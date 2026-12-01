@@ -65,17 +65,6 @@ ChunkPool::ChunkPool(std::size_t chunk_count)
     }
 }
 
-/// Does not inspect reference counters: caller supplies the pin guarantee.
-/// This avoids a debug-only race with owner-thread eviction.
-const EventChunk& ChunkPool::read_pinned(
-    ChunkId id
-) const noexcept
-{
-    assert(id < capacity_);
-
-    return chunks_[id];
-}
-
 ChunkId ChunkPool::acquire() noexcept
 {
     if (free_count_ == 0) [[unlikely]] {
@@ -120,7 +109,6 @@ void ChunkPool::release(ChunkId id) noexcept
 EventChunk& ChunkPool::get(ChunkId id) noexcept
 {
     assert(id < capacity_);
-    assert(references_[id] > 0);
 
     return chunks_[id];
 }
@@ -130,7 +118,6 @@ const EventChunk& ChunkPool::get(
 ) const noexcept
 {
     assert(id < capacity_);
-    assert(references_[id] > 0);
 
     return chunks_[id];
 }

@@ -9,6 +9,7 @@
 
 #include "timemachine/recorder/chunk_pool.hpp"
 #include "timemachine/recorder/recorder_snapshot.hpp"
+#include "timemachine/recorder/incident_snapshot.hpp"
 
 #include <array>
 #include <cstddef>
@@ -39,8 +40,16 @@ struct ChunkedRecorderStatistics {
 /// Concurrent readers require safe publication and a race-free payload accessor.
 class ChunkedFlightRecorder final {
 public:
+    /**
+    * @brief Pool capacity sufficient for live history and
+    *        one fully retained incident.
+    *
+    * The incident may retain both a complete pre-history
+    * segment and a complete post-history segment while
+    * the recorder continues replacing its live history.
+    */
     static constexpr std::size_t default_pool_chunks =
-        max_history_chunks * 2;
+        max_history_chunks + 2 * incident_segment_capacity;
 
     /// History capacity must be a power of two within max_history_chunks;
     /// pool capacity must be at least twice history capacity.
@@ -107,6 +116,79 @@ public:
     [[nodiscard]]
     ChunkedRecorderStatistics statistics() const noexcept;
 
+    /**
+     * @brief Begin retaining an incident's event history.
+     *
+     * Seals the current active chunk and retains the
+     * available live history as the pre-incident segment.
+     *
+     * Subsequent sealed chunks are retained automatically
+     * as post-incident history until its capacity is reached.
+     *
+     * @param incident Empty descriptor at a stable address.
+     * @param metadata Initial incident metadata.
+     *
+     * @return False if another snapshot or incident is
+     *         outstanding, or the configured pool cannot
+     *         guarantee the required recording reserve.
+     *
+     * Failure leaves the recorder and descriptor unchanged.
+     *
+     * @note Collector thread only.
+     */
+    [[nodiscard]]
+    bool begin_incident(
+        IncidentSnapshot& incident,
+        const IncidentMetadata& metadata
+    ) noexcept;
+
+    /**
+     * @brief Check whether post-incident capacity is exhausted.
+     *
+     * Once exhausted, additional chunks are not retained
+     * by the incident. Normal recording continues.
+     *
+     * @note Collector thread only.
+     */
+    [[nodiscard]]
+    bool incident_capacity_reached() const noexcept;
+
+    /**
+     * @brief Seal the final post-incident chunk.
+     *
+     * After this operation, no additional chunks are retained
+     * by the incident. The descriptor is not yet publishable:
+     * final incident metadata must be committed separately.
+     *
+     * @pre An incident is currently being captured.
+     * @note Collector thread only.
+     */
+    void finish_incident_capture() noexcept;
+
+    /**
+     * @brief Commit final metadata and seal the descriptor.
+     *
+     * @pre finish_incident_capture() has been called.
+     * @pre Metadata event counts match the retained segments.
+     * @note Collector thread only.
+     */
+    void seal_incident(
+        IncidentSnapshot& incident,
+        const IncidentMetadata& metadata
+    ) noexcept;
+
+    /**
+     * @brief Release all chunk references held by an incident.
+     *
+    * @pre No Storage Worker is accessing the descriptor
+     *      or any of its retained chunks.
+     * @pre The incident is sealed.
+     * @note Collector thread only.
+     */
+    void release_incident(
+        IncidentSnapshot& incident
+    ) noexcept;
+
 private:
     [[nodiscard]]
     bool rotate() noexcept;
@@ -114,6 +196,23 @@ private:
     void evict_oldest() noexcept;
 
     void seal_active() noexcept;
+
+    /**
+     * @brief Retain a sealed chunk in the post-history segment.
+     *
+     * Called only at chunk boundaries. Does not allocate,
+     * copy event payload or perform inter-thread synchronization.
+     */
+    void retain_post_chunk(ChunkId id) noexcept;
+
+    /// Seal the active chunk, removing it if it is empty.
+    void seal_nonempty_active() noexcept;
+
+    /// Descriptor retained until Storage completion.
+    IncidentSnapshot* outstanding_incident_{};
+
+    /// Non-null only while post-incident capture is enabled.
+    IncidentSnapshot* capturing_incident_{};
 
     ChunkPool pool_;
 

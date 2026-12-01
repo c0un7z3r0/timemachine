@@ -38,13 +38,6 @@ public:
     ChunkPool(ChunkPool&&) = delete;
     ChunkPool& operator=(ChunkPool&&) = delete;
 
-    // The caller must guarantee that the chunk remains
-    // pinned for the entire duration of access.
-    [[nodiscard]]
-    const EventChunk& read_pinned(
-        ChunkId id
-    ) const noexcept;
-
     /// Take one free ID with one reference, or return invalid_chunk_id.
     /// Does not reset payload or metadata.
     [[nodiscard]]
