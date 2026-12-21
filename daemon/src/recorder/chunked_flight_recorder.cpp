@@ -333,10 +333,18 @@ bool ChunkedFlightRecorder::begin_incident(
 
 bool ChunkedFlightRecorder::incident_capacity_reached() const noexcept
 {
-    // Counts sealed chunks only. A full active chunk is not reflected here
-    // until rotation or explicit sealing retains it.
-    return capturing_incident_ != nullptr
-        && capturing_incident_->post_.full();
+    if (capturing_incident_ == nullptr) {
+        return false;
+    }
+
+    const auto& post = capturing_incident_->post_;
+
+    // Recognize an exactly full final active chunk without waiting for one
+    // extra event to rotate it. finish_incident_capture() will retain it.
+    return post.full()
+        || (post.chunks().size() == incident_segment_capacity - 1
+            && active_ != nullptr
+            && active_->full());
 }
 
 void ChunkedFlightRecorder::finish_incident_capture() noexcept

@@ -7,7 +7,8 @@ find_program(BPFTOOL NAMES bpftool REQUIRED)
 find_package(PkgConfig REQUIRED)
 
 pkg_check_modules(
-    LIBBPF REQUIRED IMPORTED_TARGET libbpf
+    # Bounded ring-buffer consumption requires libbpf 1.5 or newer.
+    LIBBPF REQUIRED IMPORTED_TARGET libbpf>=1.5
 )
 
 set(

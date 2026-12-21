@@ -2,13 +2,13 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 
 /** @file
- * Single-slot collector/worker handoff for one immutable snapshot.
+ * Single-slot collector/worker handoff for one immutable incident snapshot.
  * Release/acquire transitions publish payload and acknowledge completion.
  */
 
 #pragma once
 
-#include "timemachine/recorder/recorder_snapshot.hpp"
+#include "timemachine/recorder/incident_snapshot.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -27,6 +27,8 @@ enum class MailboxState : std::uint32_t {
 };
 
 /// Diagnostic worker result; error is a positive errno value or zero.
+/// Totals and checksum cover the bytes actually inspected, which may be
+/// incomplete on failure. The checksum excludes descriptor metadata.
 struct SnapshotResult {
     std::uint64_t events{};
     std::uint64_t bytes{};
@@ -36,6 +38,8 @@ struct SnapshotResult {
 
 /// One producer and one consumer with externally managed lifetimes.
 /// Not a general queue; waits may block. State alone does not pin chunks.
+/// Idle may contain a descriptor under capture; only a sealed incident may
+/// transition to Ready. Collector must not stop with an outstanding capture.
 class SnapshotMailbox final {
 public:
     SnapshotMailbox() = default;
@@ -54,9 +58,9 @@ public:
         );
     }
 
-    // Collector thread only.
+    /// Collector only: mutate the descriptor at its stable address while Idle.
     [[nodiscard]]
-    RecorderSnapshot& writable_snapshot() noexcept
+    IncidentSnapshot& writable_snapshot() noexcept
     {
         assert(state() == MailboxState::Idle);
 
@@ -68,7 +72,7 @@ public:
     void publish() noexcept
     {
         assert(state() == MailboxState::Idle);
-        assert(snapshot_.valid());
+        assert(snapshot_.sealed());
 
         state_.store(
             MailboxState::Ready,
@@ -81,7 +85,7 @@ public:
     // Storage thread only.
     /// Wait for work or shutdown. Returned pointer is borrowed until complete().
     [[nodiscard]]
-    const RecorderSnapshot* wait_for_snapshot() noexcept
+    const IncidentSnapshot* wait_for_snapshot() noexcept
     {
         for (;;) {
             const auto current = state();
@@ -135,7 +139,7 @@ public:
 
     // Collector thread only.
     [[nodiscard]]
-    RecorderSnapshot& completed_snapshot() noexcept
+    IncidentSnapshot& completed_snapshot() noexcept
     {
         assert(state() == MailboxState::Completed);
 
@@ -147,7 +151,7 @@ public:
     void recycle() noexcept
     {
         assert(state() == MailboxState::Completed);
-        assert(!snapshot_.valid());
+        assert(snapshot_.state() == IncidentSnapshotState::Empty);
 
         state_.store(
             MailboxState::Idle,
@@ -156,7 +160,9 @@ public:
     }
 
     // Collector thread only.
-    /// Shutdown-only blocking wait; caller must not invoke after Stopping.
+    /// Shutdown-only blocking wait. Finalize/publish any in-progress capture
+    /// first; Idle by itself does not imply the descriptor is empty.
+    /// Must not be invoked after Stopping.
     void wait_for_completion() noexcept
     {
         for (;;) {
@@ -175,10 +181,11 @@ public:
     }
 
     // Collector thread only.
-    /// Request worker exit from Idle only; caller must subsequently join.
+    /// Request worker exit from Idle with an empty descriptor; then join.
     void stop() noexcept
     {
         assert(state() == MailboxState::Idle);
+        assert(snapshot_.state() == IncidentSnapshotState::Empty);
 
         state_.store(
             MailboxState::Stopping,
@@ -196,7 +203,7 @@ private:
     };
 
     alignas(64)
-    RecorderSnapshot snapshot_;
+    IncidentSnapshot snapshot_;
 
     alignas(64)
     SnapshotResult result_{};

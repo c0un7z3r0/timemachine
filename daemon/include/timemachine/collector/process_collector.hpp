@@ -63,6 +63,22 @@ public:
     [[nodiscard]]
     int poll(int timeout_ms) noexcept;
 
+    /**
+     * @brief Consume at most max_records delivered records per invocation.
+     *
+     * Check queued data before waiting for a notification, then consume again
+     * after readiness or timeout. This avoids stranding backlog after a
+     * bounded read with adaptive BPF wakeups. The timeout must be nonnegative
+     * and max_records must be in [1, INT_MAX]. Returns count or negative error.
+     * Bounds callbacks, not elapsed time; discarded records do not invoke the
+     * callback. Owner thread only; no new work per event.
+     */
+    [[nodiscard]]
+    int poll_bounded(
+        int timeout_ms,
+        std::size_t max_records
+    ) noexcept;
+
     /// Detach and attempt to drain available records; zero or negative error.
     /// Repeated stop after transition to Stopped is a no-op.
     [[nodiscard]]

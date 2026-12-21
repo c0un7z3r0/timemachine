@@ -2,7 +2,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 
 /** @file
- * Read and validate pinned snapshots on the cold path.
+ * Read and validate pinned incidents on the cold path.
  * Current implementation computes a diagnostic checksum instead of writing files.
  */
 
@@ -57,10 +57,10 @@ void StorageWorker::run() noexcept
 }
 
 SnapshotResult StorageWorker::process(
-    const RecorderSnapshot& snapshot
+    const IncidentSnapshot& snapshot
 ) const noexcept
 {
-    /// FNV-1a forces a full payload read; not a cryptographic integrity guarantee.
+    // FNV-1a forces a full payload read; not a cryptographic integrity guarantee.
     constexpr std::uint64_t fnv_offset =
         14695981039346656037ULL;
 
@@ -68,48 +68,66 @@ SnapshotResult StorageWorker::process(
         1099511628211ULL;
 
     SnapshotResult result{};
-
     result.checksum = fnv_offset;
 
-    /// Validate contiguous successful-write sequences, not kernel timestamps.
-    auto expected_sequence =
-        snapshot.first_sequence();
+    const auto& metadata = snapshot.metadata();
 
-    for (const ChunkId id : snapshot.chunks()) {
-        const auto& chunk = recorder_.chunk(id);
-
-        if (chunk.metadata.first_sequence
-                != expected_sequence
-            || chunk.metadata.count == 0
-            || chunk.metadata.count
-                > records_per_chunk) {
-
-            result.error = EPROTO;
-            return result;
-        }
-
-        /// Validate count before constructing a span; read initialized records only.
-        const auto records = chunk.view();
-        const auto bytes = std::as_bytes(records);
-
-        for (const std::byte value : bytes) {
-            result.checksum ^=
-                std::to_integer<std::uint8_t>(value);
-
-            result.checksum *= fnv_prime;
-        }
-
-        result.events += records.size();
-        result.bytes += bytes.size();
-
-        expected_sequence += records.size();
+    // An empty pre- or post-segment is valid. Validate metadata before reading
+    // payload; sequence continuity must also hold across the segment boundary.
+    if (!snapshot.sealed()
+        || metadata.id == 0
+        || metadata.pre_event_count != snapshot.pre_history().event_count()
+        || metadata.post_event_count != snapshot.post_history().event_count()) {
+        result.error = EPROTO;
+        return result;
     }
 
-    /// Cross-check descriptor totals and exclusive sequence boundary.
-    if (result.events != snapshot.event_count()
-        || expected_sequence
-            != snapshot.end_sequence()) {
+    std::uint64_t expected_sequence{};
+    bool have_sequence = false;
 
+    /**
+     * Validate one segment while retaining checksum and sequence state across
+     * both segments. Only initialized records are read; metadata and padding
+     * outside the record array are not part of the diagnostic checksum.
+     */
+    const auto process_segment = [&](const IncidentSegment& segment) noexcept {
+        std::uint64_t segment_events{};
+
+        for (const ChunkId id : segment.chunks()) {
+            const auto& chunk = recorder_.chunk(id);
+
+            if (!have_sequence) {
+                expected_sequence = chunk.metadata.first_sequence;
+                have_sequence = true;
+            }
+
+            if (chunk.metadata.first_sequence != expected_sequence
+                || chunk.metadata.count == 0
+                || chunk.metadata.count > records_per_chunk) {
+                return false;
+            }
+
+            const auto records = chunk.view();
+            const auto bytes = std::as_bytes(records);
+
+            for (const std::byte value : bytes) {
+                result.checksum ^= std::to_integer<std::uint8_t>(value);
+                result.checksum *= fnv_prime;
+            }
+
+            result.events += records.size();
+            result.bytes += bytes.size();
+            segment_events += records.size();
+            expected_sequence += records.size();
+        }
+
+        return segment_events == segment.event_count();
+    };
+
+    // Short-circuit on invalid pre-history; result counters may then be partial.
+    if (!process_segment(snapshot.pre_history())
+        || !process_segment(snapshot.post_history())
+        || result.events != snapshot.event_count()) {
         result.error = EPROTO;
     }
 

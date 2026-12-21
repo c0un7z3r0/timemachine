@@ -6,7 +6,7 @@
  * route manual signal triggers and coordinate worker shutdown.
  */
 
-#include "timemachine/storage/snapshot_mailbox.hpp"
+#include "timemachine/incident/incident_controller.hpp"
 #include "timemachine/storage/storage_worker.hpp"
 #include "timemachine/collector/process_collector.hpp"
 #include "timemachine/recorder/flight_recorder.hpp"
@@ -21,10 +21,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string_view>
 
 #include <pthread.h>
+#include <time.h>
 
 namespace {
 
@@ -35,39 +37,45 @@ using timemachine::FlightRecorder;
 using timemachine::RecorderStatistics;
 using timemachine::ChunkedFlightRecorder;
 
-using timemachine::MailboxState;
-using timemachine::SnapshotMailbox;
+using timemachine::CaptureEndReason;
+using timemachine::IncidentController;
+using timemachine::IncidentMetadata;
+using timemachine::IncidentTrigger;
+using timemachine::TriggerReason;
 using timemachine::StorageWorker;
 
 /// Signal handlers only set flags; recorder and I/O operations run outside handlers.
 volatile std::sig_atomic_t stop_requested = 0;
 
+/// Record a termination request without performing any non-signal-safe work.
 void handle_signal(int) noexcept
 {
     stop_requested = 1;
 }
 
-volatile std::sig_atomic_t snapshot_requested = 0;
+volatile std::sig_atomic_t incident_requested = 0;
 
-void handle_snapshot_signal(int) noexcept
+/// Coalesce manual incident requests until the Collector reaches a boundary.
+void handle_incident_signal(int) noexcept
 {
-    snapshot_requested = 1;
+    incident_requested = 1;
 }
 
+/// Install non-restarting control handlers so an interrupted wait can return.
 bool install_signal_handlers() noexcept
 {
-    struct sigaction snapshot_action{};
+    struct sigaction incident_action{};
 
-    snapshot_action.sa_handler =
-        handle_snapshot_signal;
+    incident_action.sa_handler =
+        handle_incident_signal;
     
-    if (sigemptyset(&snapshot_action.sa_mask) < 0) {
+    if (sigemptyset(&incident_action.sa_mask) < 0) {
         return false;
     }
     
     if (sigaction(
             SIGUSR1,
-            &snapshot_action,
+            &incident_action,
             nullptr
         ) < 0) {
         return false;
@@ -105,9 +113,9 @@ int mask_control_signals(int how) noexcept
 
 /// Consume a coalescing signal flag with SIGUSR1 temporarily blocked.
 /// Standard signals are not a reliable counted command queue.
-bool take_snapshot_request() noexcept
+bool take_incident_request() noexcept
 {
-    if (snapshot_requested == 0) {
+    if (incident_requested == 0) {
         return false;
     }
 
@@ -126,9 +134,9 @@ bool take_snapshot_request() noexcept
     }
 
     const bool requested =
-        snapshot_requested != 0;
+        incident_requested != 0;
 
-    snapshot_requested = 0;
+    incident_requested = 0;
 
     if (pthread_sigmask(
             SIG_SETMASK,
@@ -141,6 +149,7 @@ bool take_snapshot_request() noexcept
     return requested;
 }
 
+/// Map the wire event type to a diagnostic name.
 const char* event_name(__u16 type) noexcept
 {
     switch (type) {
@@ -230,6 +239,7 @@ void print_event(
     );
 }
 
+/// Report a negative errno-style result from Collector or pthread adapters.
 void print_error(
     const char* operation,
     int error
@@ -244,6 +254,7 @@ void print_error(
     );
 }
 
+/// Report kernel transport and Collector accounting after detach/drain.
 void print_statistics(
     const CollectorStatistics& stats
 ) noexcept
@@ -281,6 +292,7 @@ void print_statistics(
     }
 }
 
+/// Report the fixed-size recorder and its logical history spans.
 void print_recorder_statistics(
     const FlightRecorder& recorder
 ) noexcept
@@ -307,6 +319,7 @@ void print_recorder_statistics(
     );
 }
 
+/// Report live chunk history, recorder drops and pool accounting.
 void print_chunked_statistics(
     const ChunkedFlightRecorder& recorder
 ) noexcept
@@ -340,30 +353,75 @@ void print_chunked_statistics(
     );
 }
 
-/// Acquire completion before releasing pins; copy result before slot reuse.
-void complete_snapshot(
-    ChunkedFlightRecorder& recorder,
-    SnapshotMailbox& mailbox
-) noexcept
+/// Read the same clock domain as bpf_ktime_get_ns(), once per control batch.
+/// CLOCK_MONOTONIC is supported on the target Linux systems; failure is fatal
+/// rather than silently evaluating deadlines in a different clock domain.
+std::uint64_t monotonic_now_ns() noexcept
 {
-    if (mailbox.state() != MailboxState::Completed) {
-        return;
+    timespec now{};
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        std::perror("clock_gettime(CLOCK_MONOTONIC)");
+        std::abort();
     }
 
-    const auto result = mailbox.result();
+    return static_cast<std::uint64_t>(now.tv_sec) * 1'000'000'000ULL
+        + static_cast<std::uint64_t>(now.tv_nsec);
+}
 
-    recorder.release(
-        mailbox.completed_snapshot()
+/// Stable diagnostic names for capture termination, not a persistent ABI.
+const char* capture_end_name(CaptureEndReason reason) noexcept
+{
+    switch (reason) {
+    case CaptureEndReason::DeadlineReached:
+        return "deadline";
+    case CaptureEndReason::CapacityReached:
+        return "capacity";
+    case CaptureEndReason::Shutdown:
+        return "shutdown";
+    }
+
+    return "unknown";
+}
+
+/// Log publication only on the cold path; the worker reads pins concurrently.
+void print_incident_published(const IncidentMetadata& metadata) noexcept
+{
+    std::printf(
+        "Incident published: id=%" PRIu64 " reason=%s "
+        "pre=%" PRIu64 " post=%" PRIu64 " "
+        "deadline_ns=%" PRIu64 " finalized_ns=%" PRIu64 "\n",
+        metadata.id,
+        capture_end_name(metadata.end_reason),
+        metadata.pre_event_count,
+        metadata.post_event_count,
+        metadata.deadline_ns,
+        metadata.finalized_at_ns
     );
 
-    mailbox.recycle();
+    std::fflush(stdout);
+}
 
+/// Acknowledge a ready result; report failure without abandoning live recording.
+bool complete_incident(
+    IncidentController& incidents,
+    std::uint64_t now_ns
+) noexcept
+{
+    const auto completion = incidents.complete(now_ns);
+
+    if (!completion) {
+        return true;
+    }
+
+    const auto& result = completion->result;
+
+    // Storage currently validates and checksums; no file is persisted yet.
     std::printf(
-        "Snapshot completed: "
-        "events=%" PRIu64 " "
-        "bytes=%" PRIu64 " "
-        "checksum=%016" PRIx64 " "
-        "error=%d\n",
+        "Incident worker finished: id=%" PRIu64 " "
+        "events=%" PRIu64 " bytes=%" PRIu64 " "
+        "checksum=%016" PRIx64 " error=%d\n",
+        completion->metadata.id,
         result.events,
         result.bytes,
         result.checksum,
@@ -371,10 +429,41 @@ void complete_snapshot(
     );
 
     std::fflush(stdout);
+
+    return result.error == 0;
+}
+
+/// Expose policy rejections separately from transport and recorder loss.
+void print_incident_statistics(const IncidentController& incidents) noexcept
+{
+    const auto stats = incidents.statistics();
+
+    std::printf(
+        "\n=== Incident statistics ===\n"
+        "Triggers observed   : %" PRIu64 "\n"
+        "Policy admissions  : %" PRIu64 "\n"
+        "Rejected busy      : %" PRIu64 "\n"
+        "Rejected cooldown  : %" PRIu64 "\n"
+        "Rejected capture   : %" PRIu64 "\n"
+        "Captures completed : %" PRIu64 "\n"
+        "Captures truncated : %" PRIu64 "\n"
+        "Worker completed   : %" PRIu64 "\n"
+        "Worker failed      : %" PRIu64 "\n",
+        stats.triggers_received,
+        stats.triggers_accepted,
+        stats.rejected_busy,
+        stats.rejected_cooldown,
+        stats.rejected_capture,
+        stats.captures_completed,
+        stats.captures_truncated,
+        stats.storage_completed,
+        stats.storage_failed
+    );
 }
 
 } // namespace
 
+/// Own the entire runtime; the worker is stopped and joined before recorder teardown.
 int main(int argc, char** argv)
 {
     enum class Mode {
@@ -389,7 +478,7 @@ int main(int argc, char** argv)
     if (argc > 2) {
         std::fprintf(
             stderr,
-            "Usage: %s [--count-only | --print]\n",
+            "Usage: %s [--chunked | --count-only | --print]\n",
             argv[0]
         );
         return 1;
@@ -407,7 +496,7 @@ int main(int argc, char** argv)
         } else {
             std::fprintf(
                 stderr,
-                "Usage: %s [--count-only | --print]\n",
+                "Usage: %s [--chunked | --count-only | --print]\n",
                 argv[0]
             );
             return 1;
@@ -471,6 +560,14 @@ int main(int argc, char** argv)
         break;
     }
     
+    // Controller owns the stable mailbox descriptor; it and its borrowed
+    // recorder must outlive the worker constructed below.
+    std::optional<IncidentController> incidents;
+
+    if (chunked_recorder) {
+        incidents.emplace(*chunked_recorder);
+    }
+
     ProcessCollector collector{
         callback,
         context
@@ -487,12 +584,10 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    SnapshotMailbox mailbox;
-
     std::optional<StorageWorker> storage;
 
     /// Worker inherits blocked control signals; main handles them after unblocking.
-    if (chunked_recorder) {
+    if (incidents) {
         const int mask_result =
             mask_control_signals(SIG_BLOCK);
 
@@ -505,7 +600,7 @@ int main(int argc, char** argv)
         try {
             storage.emplace(
                 *chunked_recorder,
-                mailbox
+                incidents->mailbox()
             );
         } catch (const std::exception& error) {
             std::fprintf(
@@ -521,7 +616,7 @@ int main(int argc, char** argv)
         }
 
         if (mask_control_signals(SIG_UNBLOCK) != 0) {
-            mailbox.stop();
+            incidents->mailbox().stop();
             storage->join();
 
             (void)collector.stop();
@@ -546,39 +641,68 @@ int main(int argc, char** argv)
 
     bool success = true;
 
-    /// Control work runs between polls, not per event. EINTR still permits
-    /// processing signal requests; sustained traffic may delay control handling.
+    // Keep the original poll path for baseline modes. In incident mode a
+    // batch is at most one chunk of delivered records, so control checks do
+    // not depend on the ring becoming empty under sustained producer traffic.
+    constexpr int incident_poll_timeout_ms = 100;
+    constexpr auto incident_batch_records = timemachine::records_per_chunk;
+
     while (!stop_requested) {
-        const int result = collector.poll(250);
-    
+        if (incidents) {
+            const auto now_ns = monotonic_now_ns();
+
+            if (!complete_incident(*incidents, now_ns)) {
+                success = false;
+            }
+
+            if (incidents->advance(now_ns)) {
+                print_incident_published(incidents->metadata());
+            }
+
+            if (take_incident_request()) {
+                // A manual trigger marks ingestion time, not signal delivery
+                // time or the kernel timestamp of a particular event.
+                const auto trigger_ns = monotonic_now_ns();
+
+                if (incidents->trigger(
+                        IncidentTrigger{
+                            .timestamp_ns = trigger_ns,
+                            .reason = TriggerReason::Manual
+                        },
+                        trigger_ns
+                    )) {
+                    const auto& metadata = incidents->metadata();
+
+                    std::printf(
+                        "Incident accepted: id=%" PRIu64 " "
+                        "deadline_ns=%" PRIu64 "\n",
+                        metadata.id,
+                        metadata.deadline_ns
+                    );
+                    std::fflush(stdout);
+                } else {
+                    std::fprintf(stderr, "Incident request rejected\n");
+                }
+            }
+        }
+
+        // Do not start another wait if a termination signal arrived during
+        // control processing. EINTR returns to the next control boundary.
+        if (stop_requested) {
+            break;
+        }
+
+        const int result = incidents
+            ? collector.poll_bounded(
+                incident_poll_timeout_ms,
+                incident_batch_records
+            )
+            : collector.poll(250);
+
         if (result < 0 && result != -EINTR) {
             print_error("Collector poll", result);
             success = false;
             break;
-        }
-    
-        if (chunked_recorder) {
-            complete_snapshot(
-                *chunked_recorder,
-                mailbox
-            );
-    
-            if (take_snapshot_request()) {
-                if (mailbox.state() == MailboxState::Idle
-                    && chunked_recorder->capture(
-                        mailbox.writable_snapshot()
-                    )) {
-    
-                    mailbox.publish();
-    
-                    std::printf("Snapshot published\n");
-                } else {
-                    std::fprintf(
-                        stderr,
-                        "Snapshot request rejected\n"
-                    );
-                }
-            }
         }
     }
 
@@ -593,18 +717,27 @@ int main(int argc, char** argv)
         success = false;
     }
 
-    /// Finish worker reads before releasing pins and destroying recorder memory.
+    // Detach/drain first so a capture already in progress can retain the
+    // remaining deliverable events. Never create a new incident on shutdown.
     if (storage) {
+        if (incidents->finish_on_shutdown(monotonic_now_ns())) {
+            print_incident_published(incidents->metadata());
+        }
+
+        auto& mailbox = incidents->mailbox();
+
+        // If publication is outstanding, wait until all worker reads finish.
+        // Only then release pins, recycle the slot, stop the worker and join.
         mailbox.wait_for_completion();
-    
-        complete_snapshot(
-            *chunked_recorder,
-            mailbox
-        );
-    
+
+        if (!complete_incident(*incidents, monotonic_now_ns())) {
+            success = false;
+        }
+
         mailbox.stop();
-    
         storage->join();
+
+        print_incident_statistics(*incidents);
     }
 
     CollectorStatistics stats{};
@@ -638,42 +771,8 @@ int main(int argc, char** argv)
     }
 
     if (chunked_recorder) {
-        /// Temporary synchronous shutdown diagnostic; also changes snapshot counters.
-        // Временное >
-        timemachine::RecorderSnapshot snapshot;
-
-        if (chunked_recorder->capture(snapshot)) {
-            std::uint64_t counted_events = 0;
-
-            for (const auto id : snapshot.chunks()) {
-                const auto& chunk =
-                    chunked_recorder->chunk(id);
-
-                counted_events += chunk.view().size();
-            }
-
-            std::printf(
-                "\n=== Snapshot ===\n"
-                "Chunks         : %zu\n"
-                "Events         : %" PRIu64 "\n"
-                "Counted events : %" PRIu64 "\n"
-                "First sequence : %" PRIu64 "\n"
-                "End sequence   : %" PRIu64 "\n",
-                snapshot.chunks().size(),
-                snapshot.event_count(),
-                counted_events,
-                snapshot.first_sequence(),
-                snapshot.end_sequence()
-            );
-
-            if (counted_events != snapshot.event_count()) {
-                std::fprintf(stderr, "Snapshot size mismatch\n");
-                success = false;
-            }
-
-            chunked_recorder->release(snapshot);
-        }
-        // Временное <
+        // A normal shutdown no longer creates a synthetic legacy snapshot:
+        // only an explicitly admitted incident is handed to Storage.
         print_chunked_statistics(*chunked_recorder);
     
         const auto recorder_stats =

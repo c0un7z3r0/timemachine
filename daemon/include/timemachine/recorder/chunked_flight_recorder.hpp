@@ -102,8 +102,8 @@ public:
     /// descriptor; invalidates it and returns its references to the pool.
     void release(RecorderSnapshot& snapshot) noexcept;
 
-    /// Borrow a live chunk. Current implementation delegates to get(), whose
-    /// debug reference assertion is unsafe during concurrent eviction; see review.
+    /// Borrow a live chunk. Worker access requires a published, pinned, sealed
+    /// chunk. get() deliberately does not read mutable reference counters.
     [[nodiscard]]
     const EventChunk& chunk(
         ChunkId id
@@ -132,7 +132,9 @@ public:
      *         outstanding, or the configured pool cannot
      *         guarantee the required recording reserve.
      *
-     * Failure leaves the recorder and descriptor unchanged.
+     * Admission rejection leaves the recorder unchanged; defensive rollback
+     * after sealing restores pins and leaves the descriptor empty, but may
+     * leave the active chunk sealed.
      *
      * @note Collector thread only.
      */
@@ -145,6 +147,7 @@ public:
     /**
      * @brief Check whether post-incident capacity is exhausted.
      *
+     * Includes a full active chunk if it occupies the last post-history slot.
      * Once exhausted, additional chunks are not retained
      * by the incident. Normal recording continues.
      *

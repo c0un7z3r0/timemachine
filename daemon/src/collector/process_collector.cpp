@@ -14,11 +14,14 @@
 #include "process.skel.h"
 
 #include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <type_traits>
 #include <vector>
+
+#include <sys/epoll.h>
 
 namespace timemachine {
 
@@ -214,6 +217,55 @@ int ProcessCollector::poll(
         self.ring.get(),
         timeout_ms
     );
+}
+
+int ProcessCollector::poll_bounded(
+    int timeout_ms,
+    std::size_t max_records
+) noexcept
+{
+    auto& self = *impl_;
+
+    if (self.state != CollectorState::Running
+        || timeout_ms < 0
+        || max_records == 0
+        || max_records > static_cast<std::size_t>(INT_MAX)) {
+        return -EINVAL;
+    }
+
+    auto* ring = self.ring.get();
+
+    // Never sleep with known backlog: reaching the previous batch limit
+    // need not cause another kernel wakeup. A nonzero result uses this batch.
+    const int consumed = ring_buffer__consume_n(ring, max_records);
+
+    if (consumed != 0 || timeout_ms == 0) {
+        return consumed;
+    }
+
+    // Wait on libbpf's existing epoll instance without letting its unbounded
+    // poll() consume records. There is only one ring in this collector.
+    const int epoll_fd = ring_buffer__epoll_fd(ring);
+
+    if (epoll_fd < 0) {
+        return epoll_fd;
+    }
+
+    epoll_event event{};
+    const int ready = epoll_wait(
+        epoll_fd,
+        &event,
+        1,
+        timeout_ms
+    );
+
+    if (ready < 0) {
+        return -errno;
+    }
+
+    // Even on timeout, look for records whose adaptive notification was
+    // suppressed. A zero result is also valid after spurious readiness.
+    return ring_buffer__consume_n(ring, max_records);
 }
 
 int ProcessCollector::stop() noexcept

@@ -2,7 +2,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 
 /** @file
- * Background snapshot validation worker; no persistent storage yet.
+ * Background incident validation worker; no persistent storage yet.
  */
 
 #pragma once
@@ -36,11 +36,13 @@ public:
     void join() noexcept;
 
 private:
+    /// Worker loop: wait for a sealed descriptor, validate, then publish completion.
     void run() noexcept;
 
+    /// Validate both segments in ingestion order and checksum the initialized payload.
     [[nodiscard]]
     SnapshotResult process(
-        const RecorderSnapshot& snapshot
+        const IncidentSnapshot& snapshot
     ) const noexcept;
 
     const ChunkedFlightRecorder& recorder_;

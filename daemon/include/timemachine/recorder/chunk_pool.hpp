@@ -53,8 +53,9 @@ public:
     [[nodiscard]]
     EventChunk& get(ChunkId id) noexcept;
 
-    /// Owner-thread access in this implementation: the debug assertion reads
-    /// mutable reference counters. Not safe for concurrent worker access.
+    /// Borrow immutable payload after synchronized publication and while pinned.
+    /// This accessor only checks the immutable capacity, not reference counters;
+    /// it cannot establish the lifetime of the ID on its own.
     [[nodiscard]]
     const EventChunk& get(ChunkId id) const noexcept;
 

@@ -16,6 +16,7 @@ add_executable(
     src/collector/process_collector.cpp
     src/storage/storage_worker.cpp
     src/incident/incident_engine.cpp
+    src/incident/incident_controller.cpp
     src/main.cpp
 )
 
