@@ -6,6 +6,7 @@
  * route manual and optional OOM triggers and coordinate worker shutdown.
  */
 
+#include "timemachine/daemon_options.hpp"
 #include "timemachine/incident/incident_controller.hpp"
 #include "timemachine/storage/storage_worker.hpp"
 #include "timemachine/collector/process_collector.hpp"
@@ -25,7 +26,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <string_view>
 
 #include <pthread.h>
 #include <time.h>
@@ -557,63 +557,33 @@ void print_incident_statistics(const IncidentController& incidents) noexcept
 /// Own the entire runtime; the worker is stopped and joined before recorder teardown.
 int main(int argc, char** argv)
 {
-    enum class Mode {
-        Record,
-        Chunked,
-        CountOnly,
-        Print
-    };
-    
-    Mode mode = Mode::Record;
+    using Mode = timemachine::DaemonMode;
+    using timemachine::OptionStatus;
 
-    // Persistent storage is enabled only in the chunked incident mode.
-    // The administrator provisions a private directory before startup.
-    const char* storage_directory = "/var/lib/timemachine/incidents";
+    // Parse and validate the policy before allocating or attaching anything.
+    const auto parsed = timemachine::parse_daemon_options(argc, argv);
+    if (parsed.status != OptionStatus::Ready) {
+        const bool help = parsed.status == OptionStatus::Help;
+        if (!help) {
+            std::fprintf(stderr, "%s\n", parsed.error);
+        }
 
-    // Keep previous benchmark and manual modes unchanged by default.
-    bool oom_enabled = false;
-
-    const auto usage = [&]() noexcept {
         std::fprintf(
-            stderr,
-            "Usage: %s [--chunked [--storage-dir DIR] [--oom] | --count-only | --print]\n",
+            help ? stdout : stderr,
+            "Usage: %s [--chunked [--storage-dir DIR] [--oom] "
+            "[--post-seconds N] [--cooldown-seconds N] | "
+            "--count-only | --print | --help]\n"
+            "Post capture: 1..3600 seconds (default 10); "
+            "cooldown: 0..3600 seconds (default 30).\n",
             argv[0]
         );
-    };
-
-    if (argc > 1) {
-        const std::string_view arg{argv[1]};
-
-        if (arg == "--count-only" && argc == 2) {
-            mode = Mode::CountOnly;
-        } else if (arg == "--print" && argc == 2) {
-            mode = Mode::Print;
-        } else if (arg == "--chunked") {
-            mode = Mode::Chunked;
-
-            // Accept the two chunked-only options in either order; reject
-            // duplicates and missing values rather than silently overriding.
-            bool storage_specified = false;
-
-            for (int i = 2; i < argc; ++i) {
-                const std::string_view option{argv[i]};
-
-                if (option == "--oom" && !oom_enabled) {
-                    oom_enabled = true;
-                } else if (option == "--storage-dir" && !storage_specified
-                    && i + 1 < argc && !std::string_view{argv[i + 1]}.starts_with("--")) {
-                    storage_directory = argv[++i];
-                    storage_specified = true;
-                } else {
-                    usage();
-                    return 1;
-                }
-            }
-        } else {
-            usage();
-            return 1;
-        }
+        return help ? 0 : 1;
     }
+
+    const auto& options = parsed.options;
+    const auto mode = options.mode;
+    const auto* storage_directory = options.storage_directory;
+    const bool oom_enabled = options.oom_enabled;
 
     if (!install_signal_handlers()) {
         std::perror("sigaction");
@@ -692,7 +662,7 @@ int main(int argc, char** argv)
     std::optional<IncidentController> incidents;
 
     if (chunked_recorder) {
-        incidents.emplace(*chunked_recorder);
+        incidents.emplace(*chunked_recorder, options.policy);
     }
 
     // Context is immovable and outlives the optional OOM collector.
@@ -796,6 +766,11 @@ int main(int argc, char** argv)
 
     if (incident_storage) {
         std::printf("Incident storage: %s\n", storage_directory);
+        std::printf(
+            "Incident policy: post_ns=%" PRIu64 " cooldown_ns=%" PRIu64 "\n",
+            options.policy.post_duration_ns,
+            options.policy.cooldown_ns
+        );
     }
 
     if (oom_collector) {

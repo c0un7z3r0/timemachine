@@ -32,6 +32,11 @@ option(
 if(TIMEMACHINE_BUILD_DAEMON)
     include(cmake/BPF.cmake)
     add_subdirectory(daemon)
+elseif(BUILD_TESTING)
+    # The recorder, storage and CLI policy tests have no BPF dependencies.
+    # Preserve the daemon/tests binary path in a userspace-only build.
+    find_package(Threads REQUIRED)
+    add_subdirectory(daemon/tests)
 endif()
 
 add_subdirectory(workloads)

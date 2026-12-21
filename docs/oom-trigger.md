@@ -152,8 +152,12 @@ inspect the authorized private copy of that capture:
 ```bash
 analyzer/target/release/timemachine info /path/to/incident.tmi
 analyzer/target/release/timemachine timeline /path/to/incident.tmi --tgid VICTIM_TGID
+analyzer/target/release/timemachine victim /path/to/incident.tmi
 ```
 
 Expect trigger_reason=oom, victim identity, and distinct trigger and
 admission timestamps. A matching exit need not appear due to loss,
 backlog, capture limits, or exit before/after the recorded history.
+
+The [MVP live smoke test](mvp.md) can also use --oom-attach to check
+that the hook loads while exercising manual captures. It never induces OOM.

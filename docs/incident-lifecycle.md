@@ -7,7 +7,9 @@ userspace incident engine. `SIGUSR1` is the manual trigger; optional
 `--chunked --oom` enables the [OOM source](oom-trigger.md). The default capture policy retains available live history and
 up to 10 seconds of subsequent ingestion, followed by a 30-second cooldown
 measured from Collector-side observation of worker completion. These are
-policy defaults, not configurable command-line options yet.
+policy defaults. In chunked mode, --post-seconds N (1..3600) and
+--cooldown-seconds N (0..3600) override them without changing the recorder
+capacity or per-event callback. See the [MVP guide](mvp.md).
 
 ## Ownership and publication
 

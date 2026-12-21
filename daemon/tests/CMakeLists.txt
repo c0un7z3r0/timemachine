@@ -107,3 +107,11 @@ target_compile_options(
         -Wconversion
         -Wshadow
 )
+
+# Startup policy tests do not depend on generated skeletons or libbpf.
+add_executable(daemon_options_test unit/daemon_options_test.cpp)
+target_include_directories(daemon_options_test PRIVATE ../include)
+target_compile_options(daemon_options_test PRIVATE
+    -Wall -Wextra -Wpedantic -Wconversion -Wshadow
+)
+add_test(NAME daemon_options COMMAND daemon_options_test)
