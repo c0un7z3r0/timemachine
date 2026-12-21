@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: BSD-2-Clause
+
+[package]
+name = "timemachine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.86"
+license = "BSD-2-Clause"
+description = "Offline incident analyzer for Time Machine"
+
+# The reader and CLI intentionally need only the Rust standard library.
+[dependencies]

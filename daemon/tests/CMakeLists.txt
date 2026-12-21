@@ -81,3 +81,29 @@ add_test(
 
 # A synchronization regression must fail CI instead of blocking indefinitely.
 set_tests_properties(incident_controller PROPERTIES TIMEOUT 60)
+# Generate a cross-language fixture using the production recorder and writer.
+# This executable needs neither a BPF skeleton nor libbpf at link time.
+add_executable(incident_fixture
+    integration/incident_fixture.cpp
+    ../src/recorder/chunk_pool.cpp
+    ../src/recorder/chunked_flight_recorder.cpp
+    ../src/storage/incident_storage.cpp
+    ../src/storage/crc32c.cpp
+)
+
+target_include_directories(
+    incident_fixture
+    PRIVATE
+        ../include
+        "${PROJECT_SOURCE_DIR}/protocol/kernel_abi"
+)
+
+target_compile_options(
+    incident_fixture
+    PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Wconversion
+        -Wshadow
+)

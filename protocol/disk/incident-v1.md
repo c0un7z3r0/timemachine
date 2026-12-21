@@ -3,7 +3,7 @@
 # Time Machine incident file format — v1.0
 
 This is the language-neutral persistent protocol between the C++ daemon and
-future Rust analyzer. It is not a serialization of `IncidentMetadata`, a
+Rust analyzer. It is not a serialization of `IncidentMetadata`, a
 native C++ structure, a memory image of the recorder, or a filesystem ABI.
 
 ## File layout
@@ -144,7 +144,7 @@ Treat the file as untrusted input. Before allocating or accessing payload:
 
 Do not trust a filename alone. A name with the final suffix indicates
 successful publication at some point, not verified content integrity.
-The future analyzer should reject `.part` files in normal discovery.
+The analyzer rejects `.part` paths during normal analysis.
 
 ## Publication protocol on Linux
 
