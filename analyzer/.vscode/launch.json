@@ -1,0 +1,72 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+
+        {
+            "name": "Debug unit tests in library 'timemachine'",
+            "type": "lldb",
+            "request": "launch",
+            "cargo": {
+                "args": [
+                    "test"
+                ]
+            }
+        },
+        {
+            "name": "Debug executable 'timemachine'",
+            "type": "lldb",
+            "request": "launch",
+            "cargo": {
+                "args": [
+                    "run",
+                    "--bin=timemachine"
+                ]
+            },
+            "args": []
+        },
+        {
+            "name": "Debug unit tests in executable 'timemachine'",
+            "type": "lldb",
+            "request": "launch",
+            "cargo": {
+                "args": [
+                    "test",
+                    "--bin=timemachine"
+                ]
+            }
+        },
+        {
+            "name": "Debug integration test 'cli'",
+            "type": "lldb",
+            "request": "launch",
+            "cargo": {
+                "args": [
+                    "test",
+                    "--test=cli"
+                ]
+            }
+        },
+        {
+            "name": "Debug integration test 'cpp_fixture'",
+            "type": "lldb",
+            "request": "launch",
+            "cargo": {
+                "args": [
+                    "test",
+                    "--test=cpp_fixture"
+                ]
+            }
+        },
+        {
+            "name": "Debug integration test 'format'",
+            "type": "lldb",
+            "request": "launch",
+            "cargo": {
+                "args": [
+                    "test",
+                    "--test=format"
+                ]
+            }
+        }
+    ]
+}
