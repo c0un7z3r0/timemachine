@@ -2,26 +2,28 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 
 /** @file
- * Background incident validation worker; no persistent storage yet.
+ * Background incident persistence worker.
  */
 
 #pragma once
 
 #include "timemachine/recorder/chunked_flight_recorder.hpp"
 #include "timemachine/storage/snapshot_mailbox.hpp"
+#include "timemachine/storage/incident_storage.hpp"
 
 #include <thread>
 
 namespace timemachine {
 
-/// Borrows recorder and mailbox, both of which must outlive the thread.
+/// Borrows recorder, mailbox and storage; all must outlive the thread.
 /// Caller must complete outstanding work, stop mailbox and join before destruction.
 class StorageWorker final {
 public:
     /// Start worker immediately; thread creation may throw.
     StorageWorker(
         const ChunkedFlightRecorder& recorder,
-        SnapshotMailbox& mailbox
+        SnapshotMailbox& mailbox,
+        const IncidentStorage& storage
     );
 
     /// Terminate if explicit shutdown/join was omitted.
@@ -36,17 +38,12 @@ public:
     void join() noexcept;
 
 private:
-    /// Worker loop: wait for a sealed descriptor, validate, then publish completion.
+    /// Worker loop: persist a sealed descriptor and acknowledge all payload reads.
     void run() noexcept;
-
-    /// Validate both segments in ingestion order and checksum the initialized payload.
-    [[nodiscard]]
-    SnapshotResult process(
-        const IncidentSnapshot& snapshot
-    ) const noexcept;
 
     const ChunkedFlightRecorder& recorder_;
     SnapshotMailbox& mailbox_;
+    const IncidentStorage& storage_;
 
     std::thread thread_;
 };

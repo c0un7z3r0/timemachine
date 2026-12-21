@@ -4,6 +4,11 @@
 # Build directory
 build/
 
+# Local captures contain process telemetry.
+*.tmi
+*.tmi.part
+timemachine-test-*/
+
 ### C ###
 # Prerequisites
 *.d

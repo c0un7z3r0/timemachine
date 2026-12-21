@@ -133,7 +133,7 @@ std::optional<IncidentCompletion> IncidentController::complete(
     recorder_.release_incident(mailbox_.completed_snapshot());
     mailbox_.recycle();
 
-    engine_.storage_finished(completion.result.error == 0, now_ns);
+    engine_.storage_finished(completion.result.succeeded(), now_ns);
 
     return completion;
 }

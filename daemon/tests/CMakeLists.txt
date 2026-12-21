@@ -38,6 +38,8 @@ add_executable(incident_controller_test
     ../src/incident/incident_engine.cpp
     ../src/incident/incident_controller.cpp
     ../src/storage/storage_worker.cpp
+    ../src/storage/incident_storage.cpp
+    ../src/storage/crc32c.cpp
 )
 
 target_include_directories(
@@ -61,6 +63,15 @@ target_link_libraries(
     incident_controller_test
     PRIVATE
         Threads::Threads
+)
+
+# Inject interrupted writes and a directory-sync failure via the test linker.
+# No fault-injection branch is compiled into the production writer.
+target_link_options(
+    incident_controller_test
+    PRIVATE
+        -Wl,--wrap=writev
+        -Wl,--wrap=fsync
 )
 
 add_test(

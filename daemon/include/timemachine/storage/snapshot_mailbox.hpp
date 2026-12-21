@@ -9,6 +9,7 @@
 #pragma once
 
 #include "timemachine/recorder/incident_snapshot.hpp"
+#include "timemachine/storage/storage_result.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -24,16 +25,6 @@ enum class MailboxState : std::uint32_t {
     Processing,
     Completed,
     Stopping
-};
-
-/// Diagnostic worker result; error is a positive errno value or zero.
-/// Totals and checksum cover the bytes actually inspected, which may be
-/// incomplete on failure. The checksum excludes descriptor metadata.
-struct SnapshotResult {
-    std::uint64_t events{};
-    std::uint64_t bytes{};
-    std::uint64_t checksum{};
-    int error{};
 };
 
 /// One producer and one consumer with externally managed lifetimes.

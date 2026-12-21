@@ -18,7 +18,7 @@ policy defaults, not configurable command-line options yet.
 | `IncidentController` | Coordinate the engine, recorder and mailbox at batch boundaries. |
 | `ChunkedFlightRecorder` | Seal chunks, maintain live history and retain/release incident pins. |
 | `SnapshotMailbox` | Own one stable-address incident descriptor and synchronize its handoff. |
-| `StorageWorker` | Read sealed, pinned payload; validate sequences and compute a diagnostic checksum. |
+| `StorageWorker` | Validate pinned payload and persist it according to disk v1. |
 
 The lifecycle uses separate engine and mailbox states:
 
@@ -39,13 +39,16 @@ The Collector acquires Completed before releasing pins and clearing the
 descriptor. Neither the worker nor its const chunk accessor reads or
 modifies the mutable pool reference counters.
 
-The handoff does not copy events: the only per-event payload copy remains
-the existing append into the recorder. The worker scans the initialized
-record prefix in each pinned chunk, including both segments in ingestion
-order. It checks sequence continuity, record counts and metadata counts.
-An empty segment (including both segments empty) is valid. The diagnostic
-FNV-1a checksum covers payload bytes only; it is not a cryptographic
-integrity guarantee or an on-disk format.
+The handoff does not copy events: the only per-event payload copy in the
+Collector remains the existing append into the recorder. The worker scans
+the initialized record prefix in each pinned chunk, including both segments
+in ingestion order. It checks sequence continuity, record counts and
+metadata counts. Empty segments are valid. The worker builds a bounded
+scatter/gather plan, encodes the header and trailer, calculates CRC32C and
+persists the borrowed payload with writev. The file is synchronized and
+published with a non-replacing rename, followed by directory fsync. See
+[incident file format v1](../protocol/disk/incident-v1.md) for the byte
+layout, validation and durability contract.
 
 ## Batch boundaries and timing
 
@@ -80,7 +83,8 @@ On shutdown the Collector detaches and attempts to drain the ring, seals
 any active incident, publishes it, waits for worker completion, releases
 pins, and only then stops and joins the worker. Shutdown does not create
 a synthetic incident. Draining is best effort, not proof of kernel producer
-quiescence. A failed worker validation is counted, pins are still released,
+quiescence. A failed validation or storage operation is counted; pins are
+still released,
 and the daemon continues recording until shutdown (with a nonzero exit
 status if a worker failure was observed).
 
@@ -94,10 +98,17 @@ cmake --build --preset clang-debug
 ctest --test-dir build/clang-debug --output-on-failure
 ```
 
+Provision the private storage directory before starting the daemon
+(default: /var/lib/timemachine/incidents; override with
+`--chunked --storage-dir DIR`). The directory must already exist, be owned
+by the effective daemon user, and have permission bits 0700.
 Run the daemon from one terminal. The shell prints the exact process ID
 which the daemon inherits through exec:
 
 ```bash
+sudo install -d -m 0700 /var/lib/timemachine/incidents
+# One-time provisioning: synchronize the newly created directory hierarchy.
+sudo sync -f /var/lib/timemachine/incidents
 sudo sh -c 'echo "Daemon PID: $$"; exec build/clang-debug/daemon/timemachined --chunked'
 ```
 
@@ -109,7 +120,8 @@ sudo kill -USR1 PID
 ```
 
 Observe `Incident accepted`, then `Incident published` after the deadline
-or capacity limit, and finally `Incident worker finished` with `error=0`.
+or capacity limit, and finally `Incident worker finished` with
+`status=durable error=0`. The output gives the final .tmi basename.
 Send a second trigger before the first capture finishes to observe busy
 rejection. After its worker completes, another trigger within 30 seconds
 should be rejected by cooldown. After cooldown, trigger again and stop
@@ -127,9 +139,13 @@ pins should be released: Pool available + History chunks = Pool capacity.
 
 ## Current limitations
 
-- The worker validates and checksums; it does not persist to a file.
-- No automatic OOM trigger, file format, disk durability protocol or Rust
+- No automatic OOM trigger, orphan recovery, disk retention policy or Rust
   analyzer is integrated yet.
+- Storage is synchronous on the worker; slow or failed I/O extends the
+  interval during which new incident triggers are rejected as busy.
+- Use a persistent local filesystem that supports RENAME_NOREPLACE and
+  directory fsync. Power-loss behavior depends on filesystem/device flush
+  semantics; a .part file can remain after a crash.
 - Kernel ring losses and recorder losses are accounted independently.
   Contiguous recorder sequence numbers do not prove zero kernel event loss.
 - No precise event-time window, kernel-time sorting or CPU-affinity tuning

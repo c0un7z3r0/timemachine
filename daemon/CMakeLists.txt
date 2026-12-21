@@ -15,6 +15,8 @@ add_executable(
     src/recorder/chunked_flight_recorder.cpp
     src/collector/process_collector.cpp
     src/storage/storage_worker.cpp
+    src/storage/incident_storage.cpp
+    src/storage/crc32c.cpp
     src/incident/incident_engine.cpp
     src/incident/incident_controller.cpp
     src/main.cpp

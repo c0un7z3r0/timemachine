@@ -9,13 +9,87 @@
 
 #include "timemachine/incident/incident_controller.hpp"
 #include "timemachine/storage/storage_worker.hpp"
+#include "timemachine/storage/crc32c.hpp"
 
+#include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <csignal>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <span>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+
+// GNU/LLD link wrapping is enabled only for this test target. Fault
+// injection affects the actual writer without adding production branches.
+namespace {
+
+std::atomic<int> inject_write_stage{};
+std::atomic<bool> inject_directory_sync_error{};
+
+} // namespace
+
+extern "C" ssize_t __real_writev(int, const iovec*, int);
+extern "C" int __real_fsync(int);
+
+/**
+ * @brief Inject EINTR and a successful short write within the first iovec.
+ *
+ * The partial write is performed by the real kernel writev; subsequent
+ * attempts run normally. Stage zero means pass-through.
+ */
+extern "C" ssize_t __wrap_writev(
+    int fd,
+    const iovec* vectors,
+    int count
+)
+{
+    const int stage = inject_write_stage.load(std::memory_order_relaxed);
+
+    if (stage == 2) {
+        inject_write_stage.store(1, std::memory_order_relaxed);
+        errno = EINTR;
+        return -1;
+    }
+
+    if (stage == 1) {
+        inject_write_stage.store(0, std::memory_order_relaxed);
+
+        iovec prefix = vectors[0];
+        prefix.iov_len = 73; // Within the production 160-byte header.
+        return __real_writev(fd, &prefix, 1);
+    }
+
+    return __real_writev(fd, vectors, count);
+}
+
+/// Inject a single sync error only for a directory fd; file I/O remains real.
+extern "C" int __wrap_fsync(int fd)
+{
+    if (inject_directory_sync_error.load(std::memory_order_relaxed)) {
+        struct stat status{};
+
+        if (::fstat(fd, &status) == 0 && S_ISDIR(status.st_mode)) {
+            inject_directory_sync_error.store(false, std::memory_order_relaxed);
+            errno = EIO;
+            return -1;
+        }
+    }
+
+    return __real_fsync(fd);
+}
 
 namespace {
 
@@ -62,25 +136,193 @@ void append_events(
     }
 }
 
-/// Independent expected checksum of the original wire bytes in ingestion order.
-std::uint64_t expected_checksum(
+/**
+ * @brief Isolated, private test storage rooted in the test working directory.
+ *
+ * Tests create only their own directory and remove it after the worker joins.
+ * Production storage never auto-removes files.
+ */
+class TestDirectory final {
+public:
+    TestDirectory()
+    {
+        require(::mkdtemp(path_) != nullptr, "mkdtemp failed");
+    }
+
+    ~TestDirectory()
+    {
+        std::error_code error;
+        std::filesystem::remove_all(path_, error);
+        require(!error, "Cannot remove test directory");
+    }
+
+    TestDirectory(const TestDirectory&) = delete;
+    TestDirectory& operator=(const TestDirectory&) = delete;
+
+    [[nodiscard]]
+    const char* path() const noexcept { return path_; }
+
+    /// Build a test-only pathname from the worker's final basename.
+    [[nodiscard]]
+    std::filesystem::path file(const SnapshotResult& result) const
+    {
+        return std::filesystem::path{path_} / result.filename.data();
+    }
+
+private:
+    char path_[sizeof("./timemachine-test-XXXXXX")] =
+        "./timemachine-test-XXXXXX";
+};
+
+/// Read a completed file independently of the production encoder.
+std::vector<char> read_file(const std::filesystem::path& path)
+{
+    std::ifstream input{path, std::ios::binary};
+    require(input.is_open(), "Cannot open incident file");
+
+    std::vector<char> bytes{
+        std::istreambuf_iterator<char>{input},
+        std::istreambuf_iterator<char>{}
+    };
+
+    require(!input.bad(), "Cannot read incident file");
+    return bytes;
+}
+
+/// Decode a little-endian number from a known, bounds-checked test span.
+std::uint64_t read_le(
+    std::span<const char> bytes,
+    std::size_t offset,
+    std::size_t width
+)
+{
+    require(width <= 8 && offset <= bytes.size()
+        && width <= bytes.size() - offset, "Test decoder out of bounds");
+
+    std::uint64_t value = 0;
+
+    for (std::size_t i = 0; i < width; ++i) {
+        value |= static_cast<std::uint64_t>(
+            static_cast<unsigned char>(bytes[offset + i])
+        ) << (8 * i);
+    }
+
+    return value;
+}
+
+/// Independent bitwise CRC32C reference; not the production lookup/intrinsic.
+std::uint32_t reference_crc(std::span<const char> bytes) noexcept
+{
+    std::uint32_t crc = 0xffffffffU;
+
+    for (const char byte : bytes) {
+        crc ^= static_cast<unsigned char>(byte);
+
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc >> 1) ^ ((crc & 1U) != 0 ? 0x82f63b78U : 0U);
+        }
+    }
+
+    return crc ^ 0xffffffffU;
+}
+
+/**
+ * @brief Minimal independent v1 framing check for test fixtures.
+ *
+ * Does not replace the future Rust analyzer. It deliberately uses literal
+ * protocol offsets so tests can catch an accidental encoder layout change.
+ */
+bool valid_file(std::span<const char> bytes)
+{
+    if (bytes.size() < 176
+        || std::memcmp(bytes.data(), "TMACHINC", 8) != 0
+        || read_le(bytes, 8, 2) != 1
+        || read_le(bytes, 10, 2) != 0
+        || read_le(bytes, 12, 4) != 160
+        || read_le(bytes, 16, 4) != 64
+        || read_le(bytes, 20, 4) != 16) {
+        return false;
+    }
+
+    const auto pre = read_le(bytes, 96, 8);
+    const auto post = read_le(bytes, 104, 8);
+
+    if (pre > 1'048'576 || post > 1'048'576
+        || bytes.size() != 176 + (pre + post) * 64) {
+        return false;
+    }
+
+    const auto trailer = bytes.size() - 16;
+
+    return std::memcmp(bytes.data() + trailer, "TMACHEND", 8) == 0
+        && read_le(bytes, trailer + 8, 4) == reference_crc(bytes.first(trailer))
+        && read_le(bytes, trailer + 12, 4) == 0;
+}
+
+/// Verify both persisted segments, metadata, sequence interval and CRC.
+std::vector<char> verify_file(
+    const TestDirectory& directory,
+    const IncidentCompletion& completion
+)
+{
+    const auto& result = completion.result;
+    const auto& metadata = completion.metadata;
+
+    require(result.succeeded(), "File was not durably published");
+    require(result.cleanup_error == 0, "Unexpected cleanup failure");
+    const auto path = directory.file(result);
+    auto bytes = read_file(path);
+
+    require(valid_file(bytes), "Invalid v1 file framing or CRC");
+    require(bytes.size() == result.file_bytes_written, "Wrong written bytes");
+    require(bytes.size() == result.bytes + 176, "Wrong framed size");
+
+    struct stat status{};
+    require(::stat(path.c_str(), &status) == 0, "Cannot stat incident");
+    require((status.st_mode & 0077U) == 0, "Incident permissions leaked");
+
+    require(read_le(bytes, 24, 8) == metadata.id, "Wrong incident ID");
+    require(read_le(bytes, 64, 8) == metadata.trigger.timestamp_ns, "Wrong trigger timestamp");
+    require(read_le(bytes, 72, 8) == metadata.accepted_at_ns, "Wrong accepted timestamp");
+    require(read_le(bytes, 80, 8) == metadata.deadline_ns, "Wrong deadline timestamp");
+    require(read_le(bytes, 88, 8) == metadata.finalized_at_ns, "Wrong finalized timestamp");
+    require(read_le(bytes, 96, 8) == metadata.pre_event_count, "Wrong pre-history count");
+    require(read_le(bytes, 104, 8) == metadata.post_event_count, "Wrong post-history count");
+    require(read_le(bytes, 128, 8) == metadata.trigger.task_start_time_ns, "Wrong task start");
+    require(read_le(bytes, 136, 4) == metadata.trigger.tid, "Wrong TID");
+    require(read_le(bytes, 140, 4) == metadata.trigger.tgid, "Wrong TGID");
+    require(read_le(bytes, 144, 2) == static_cast<std::uint16_t>(metadata.trigger.reason), "Wrong trigger reason");
+    require(read_le(bytes, 146, 1) == static_cast<std::uint8_t>(metadata.end_reason), "Wrong end reason");
+    require(read_le(bytes, 147, 1) == 0 && read_le(bytes, 148, 8) == 0
+        && read_le(bytes, 156, 4) == 0, "Nonzero reserved fields");
+
+    const auto first = read_le(bytes, 112, 8);
+    const auto end = read_le(bytes, 120, 8);
+
+    require(end >= first && end - first == result.events, "Wrong sequence range");
+    require(result.events != 0 || first == 0, "Noncanonical empty sequence range");
+    require(read_le(bytes, bytes.size() - 8, 4) == result.checksum, "Wrong reported CRC");
+
+    return bytes;
+}
+
+/// Compare persisted record bytes with original initialized wire records.
+void verify_payload(
+    std::span<const char> bytes,
     std::uint64_t first,
     std::uint64_t count
 )
 {
-    std::uint64_t checksum = 14695981039346656037ULL;
+    require(bytes.size() == 176 + count * 64, "Wrong expected payload size");
 
     for (std::uint64_t i = 0; i < count; ++i) {
         const auto event = make_event(first + i);
-        const auto bytes = std::as_bytes(std::span{&event, 1});
 
-        for (const auto byte : bytes) {
-            checksum ^= std::to_integer<std::uint8_t>(byte);
-            checksum *= 1099511628211ULL;
-        }
+        require(
+            std::memcmp(bytes.data() + 160 + i * 64, &event, 64) == 0,
+            "Persisted event differs from original input"
+        );
     }
-
-    return checksum;
 }
 
 /// Admit a manual trigger at a deterministic clock boundary.
@@ -132,13 +374,15 @@ IncidentCompletion await_completion(
  *
  * Post-history contains both a full chunk and a partial chunk. While the
  * worker can read the pinned descriptor, the Collector rotates live history
- * repeatedly. Expected checksum covers both segments, including the boundary.
+ * repeatedly. Verify the persisted bytes on both sides of the boundary.
  */
 void test_deadline_and_cooldown()
 {
     ChunkedFlightRecorder recorder{history_chunks, pool_chunks};
     IncidentController controller{recorder, policy};
-    StorageWorker worker{recorder, controller.mailbox()};
+    TestDirectory directory;
+    IncidentStorage storage{directory.path()};
+    StorageWorker worker{recorder, controller.mailbox(), storage};
 
     constexpr std::uint64_t pre = 2 * records_per_chunk + 13;
     constexpr std::uint64_t post = records_per_chunk + 17;
@@ -179,10 +423,21 @@ void test_deadline_and_cooldown()
         completion.result.bytes == (pre + post) * sizeof(process_event),
         "Wrong byte count"
     );
-    require(
-        completion.result.checksum == expected_checksum(0, pre + post),
-        "Wrong payload checksum"
-    );
+    const auto bytes = verify_file(directory, completion);
+    verify_payload(bytes, 0, pre + post);
+    require(read_le(bytes, 112, 8) == 0, "Wrong initial sequence");
+
+    // A changed header or payload and truncated framing must fail the
+    // independent reader, even if the filename still has the final suffix.
+    auto corrupted = bytes;
+    corrupted[24] ^= 1;
+    require(!valid_file(corrupted), "Corrupted header accepted");
+    corrupted = bytes;
+    corrupted[160] ^= 1;
+    require(!valid_file(corrupted), "Corrupted payload accepted");
+    corrupted = bytes;
+    corrupted.pop_back();
+    require(!valid_file(corrupted), "Truncated file accepted");
 
     verify_recycled(recorder, controller);
     require(
@@ -204,6 +459,10 @@ void test_deadline_and_cooldown()
     );
     require(second.metadata.post_event_count == 0, "Unexpected post events");
     require(second.result.error == 0, "Worker rejected pre-only capture");
+    const auto second_bytes = verify_file(directory, second);
+    require(read_le(second_bytes, 112, 8) > 0, "Expected evicted sequence prefix");
+    require(std::memcmp(bytes.data() + 32, second_bytes.data() + 32, 16) == 0,
+        "Session ID changed inside one daemon");
 
     verify_recycled(recorder, controller);
 
@@ -222,12 +481,14 @@ void test_deadline_and_cooldown()
     worker.join();
 }
 
-/// Validate an empty incident, including the FNV offset basis.
+/// Persist an empty incident as a valid header and trailer without payload.
 void test_empty_incident()
 {
     ChunkedFlightRecorder recorder{history_chunks, pool_chunks};
     IncidentController controller{recorder, policy};
-    StorageWorker worker{recorder, controller.mailbox()};
+    TestDirectory directory;
+    IncidentStorage storage{directory.path()};
+    StorageWorker worker{recorder, controller.mailbox(), storage};
 
     require(!controller.finish_on_shutdown(0), "Idle shutdown published");
     require(trigger(controller, 1), "Empty history should permit capture");
@@ -241,10 +502,8 @@ void test_empty_incident()
         completion.result.events == 0 && completion.result.bytes == 0,
         "Wrong empty totals"
     );
-    require(
-        completion.result.checksum == expected_checksum(0, 0),
-        "Wrong empty checksum"
-    );
+    const auto bytes = verify_file(directory, completion);
+    verify_payload(bytes, 0, 0);
 
     verify_recycled(recorder, controller);
     controller.mailbox().stop();
@@ -256,7 +515,9 @@ void test_idle_worker_shutdown()
 {
     ChunkedFlightRecorder recorder{history_chunks, pool_chunks};
     IncidentController controller{recorder, policy};
-    StorageWorker worker{recorder, controller.mailbox()};
+    TestDirectory directory;
+    IncidentStorage storage{directory.path()};
+    StorageWorker worker{recorder, controller.mailbox(), storage};
 
     require(!controller.finish_on_shutdown(1), "Idle shutdown published");
     require(!controller.complete(1), "Idle mailbox had a result");
@@ -277,7 +538,9 @@ void test_worker_rejects_bad_metadata()
 {
     ChunkedFlightRecorder recorder{history_chunks, pool_chunks};
     SnapshotMailbox mailbox;
-    StorageWorker worker{recorder, mailbox};
+    TestDirectory directory;
+    IncidentStorage storage{directory.path()};
+    StorageWorker worker{recorder, mailbox, storage};
 
     append_events(recorder, 0, 3);
 
@@ -294,6 +557,7 @@ void test_worker_rejects_bad_metadata()
     mailbox.wait_for_completion();
 
     require(mailbox.result().error == EPROTO, "Worker accepted malformed metadata");
+    require(std::filesystem::is_empty(directory.path()), "Invalid incident created a file");
 
     recorder.release_incident(mailbox.completed_snapshot());
     mailbox.recycle();
@@ -313,7 +577,9 @@ void test_post_only_incident()
 {
     ChunkedFlightRecorder recorder{history_chunks, pool_chunks};
     IncidentController controller{recorder, policy};
-    StorageWorker worker{recorder, controller.mailbox()};
+    TestDirectory directory;
+    IncidentStorage storage{directory.path()};
+    StorageWorker worker{recorder, controller.mailbox(), storage};
 
     require(trigger(controller, 100), "Post-only trigger rejected");
     append_events(recorder, 42, 17);
@@ -326,10 +592,8 @@ void test_post_only_incident()
     require(completion.metadata.pre_event_count == 0, "Unexpected pre events");
     require(completion.metadata.post_event_count == 17, "Wrong post events");
     require(completion.result.error == 0, "Worker rejected post-only capture");
-    require(
-        completion.result.checksum == expected_checksum(42, 17),
-        "Wrong post-only checksum"
-    );
+    const auto bytes = verify_file(directory, completion);
+    verify_payload(bytes, 42, 17);
 
     verify_recycled(recorder, controller);
     controller.mailbox().stop();
@@ -433,6 +697,289 @@ void test_admission_rollback()
     controller.mailbox().stop();
 }
 
+/// Verify the standard CRC32C test vector with both dispatch paths.
+void test_crc32c()
+{
+    constexpr std::string_view input = "123456789";
+    const auto bytes = std::as_bytes(std::span{input.data(), input.size()});
+
+    for (const bool allow_hardware : {false, true}) {
+        Crc32c crc{allow_hardware};
+
+        require(crc.value() == 0, "Wrong empty CRC");
+        crc.update(bytes.first(2));
+        crc.update({});
+        crc.update(bytes.subspan(2));
+
+        require(crc.value() == 0xe3069283U, "Wrong CRC32C check vector");
+
+        Crc32c whole{allow_hardware};
+        whole.update(bytes);
+        require(whole.value() == crc.value(), "CRC changed across split updates");
+    }
+}
+
+/// Reject insecurely permissioned or symlinked storage directories.
+void test_directory_validation()
+{
+    TestDirectory directory;
+    require(::chmod(directory.path(), 0755) == 0, "chmod failed");
+
+    bool rejected = false;
+
+    try {
+        IncidentStorage invalid{directory.path()};
+    } catch (const std::system_error& error) {
+        rejected = error.code().value() == EACCES;
+    }
+
+    require(rejected, "Public storage directory accepted");
+    require(::chmod(directory.path(), 0700) == 0, "Cannot restore permissions");
+
+    TestDirectory other;
+    const auto link = std::filesystem::path{other.path()} / "link";
+    std::filesystem::create_directory_symlink(
+        std::filesystem::absolute(directory.path()),
+        link
+    );
+
+    rejected = false;
+
+    try {
+        IncidentStorage invalid{link.c_str()};
+    } catch (const std::system_error&) {
+        rejected = true;
+    }
+
+    require(rejected, "Symlink storage directory accepted");
+}
+
+/**
+ * @brief Real short-write/error path using RLIMIT_FSIZE.
+ *
+ * The kernel first writes up to the limit and then returns EFBIG. The test
+ * ignores SIGXFSZ as the daemon does and restores the original soft limit
+ * before testing recovery. No fake filesystem or writer is used.
+ */
+void test_short_write_failure()
+{
+    TestDirectory directory;
+    IncidentStorage storage{directory.path()};
+    ChunkedFlightRecorder recorder{history_chunks, pool_chunks};
+    IncidentController controller{recorder, policy};
+    StorageWorker worker{recorder, controller.mailbox(), storage};
+
+    append_events(recorder, 0, 16);
+    require(trigger(controller, 1), "Failure test admission failed");
+
+    struct rlimit original{};
+    require(::getrlimit(RLIMIT_FSIZE, &original) == 0, "getrlimit failed");
+    require(original.rlim_max >= 256, "RLIMIT_FSIZE hard limit too low");
+
+    auto constrained = original;
+    constrained.rlim_cur = 256;
+
+    const auto previous_handler = std::signal(SIGXFSZ, SIG_IGN);
+    require(previous_handler != SIG_ERR, "SIGXFSZ mask failed");
+    require(::setrlimit(RLIMIT_FSIZE, &constrained) == 0, "setrlimit failed");
+
+    require(controller.advance(11), "Failure test publication failed");
+    const auto failed = await_completion(controller, 12);
+
+    require(::setrlimit(RLIMIT_FSIZE, &original) == 0, "Cannot restore RLIMIT_FSIZE");
+    require(std::signal(SIGXFSZ, previous_handler) != SIG_ERR, "Cannot restore SIGXFSZ");
+
+    require(failed.result.error == EFBIG, "Expected EFBIG after a short write");
+    require(failed.result.file_bytes_written == 256, "Short write accounting incorrect");
+    require(failed.result.status == StorageStatus::NotPublished, "Partial file published");
+    require(failed.result.cleanup_error == 0, "Partial file cleanup failed");
+    require(std::filesystem::is_empty(directory.path()), "Partial file remains");
+    require(controller.statistics().storage_failed == 1, "Failure not accounted");
+    verify_recycled(recorder, controller);
+
+    require(trigger(controller, 42), "Cannot capture after storage failure");
+    require(controller.advance(52), "Recovery capture not published");
+    const auto recovered = await_completion(controller, 53);
+    const auto bytes = verify_file(directory, recovered);
+    verify_payload(bytes, 0, 16);
+    verify_recycled(recorder, controller);
+
+    controller.mailbox().stop();
+    worker.join();
+}
+
+/// A failed directory sync must preserve the renamed complete file.
+void test_unconfirmed_publication()
+{
+    TestDirectory directory;
+    IncidentStorage storage{directory.path()};
+    ChunkedFlightRecorder recorder{history_chunks, pool_chunks};
+    IncidentController controller{recorder, policy};
+    StorageWorker worker{recorder, controller.mailbox(), storage};
+
+    append_events(recorder, 5, 3);
+    require(trigger(controller, 1), "Unconfirmed test admission failed");
+
+    inject_directory_sync_error.store(true, std::memory_order_relaxed);
+    require(controller.advance(11), "Unconfirmed test publication failed");
+    const auto completion = await_completion(controller, 12);
+
+    require(!inject_directory_sync_error.load(std::memory_order_relaxed),
+        "Directory sync fault not exercised");
+    require(completion.result.error == EIO, "Wrong directory-sync error");
+    require(completion.result.status == StorageStatus::PublishedUnconfirmed,
+        "Directory-sync failure misclassified");
+    require(!completion.result.succeeded(), "Unconfirmed file counted as durable");
+
+    const auto path = directory.file(completion.result);
+    const auto bytes = read_file(path);
+    require(valid_file(bytes), "Complete file was not preserved");
+    verify_payload(bytes, 5, 3);
+
+    auto temporary = path;
+    temporary += ".part";
+    require(!std::filesystem::exists(temporary), "Renamed temp still exists");
+    require(controller.statistics().storage_failed == 1, "Failure not accounted");
+    verify_recycled(recorder, controller);
+
+    controller.mailbox().stop();
+    worker.join();
+}
+
+/// Repeated persistence of one descriptor must never overwrite a final file.
+void test_name_collision()
+{
+    TestDirectory directory;
+    IncidentStorage storage{directory.path()};
+    ChunkedFlightRecorder recorder{history_chunks, pool_chunks};
+    IncidentSnapshot snapshot;
+
+    append_events(recorder, 17, 3);
+
+    IncidentMetadata metadata{
+        .id = 7,
+        .end_reason = CaptureEndReason::Shutdown
+    };
+
+    require(recorder.begin_incident(snapshot, metadata), "Collision admission failed");
+    recorder.finish_incident_capture();
+    metadata.pre_event_count = snapshot.pre_history().event_count();
+    metadata.post_event_count = snapshot.post_history().event_count();
+    recorder.seal_incident(snapshot, metadata);
+
+    // The writer must recover from both EINTR and a successful partial
+    // write that splits the header, not just from partial records.
+    inject_write_stage.store(2, std::memory_order_relaxed);
+    const auto first = storage.persist(recorder, snapshot);
+    require(inject_write_stage.load(std::memory_order_relaxed) == 0,
+        "Short-write fault not exercised");
+    const auto bytes = verify_file(directory, IncidentCompletion{metadata, first});
+    verify_payload(bytes, 17, 3);
+
+    const auto collision = storage.persist(recorder, snapshot);
+
+    require(collision.error == EEXIST, "Existing final file was overwritten");
+    require(collision.status == StorageStatus::NotPublished, "Collision reported success");
+    require(collision.cleanup_error == 0, "Collision temp cleanup failed");
+    require(read_file(directory.file(first)) == bytes, "Existing file changed");
+
+    // O_EXCL must not delete an existing .part that this attempt did not own.
+    auto temporary = directory.file(first);
+    temporary += ".part";
+
+    {
+        std::ofstream output{temporary};
+        output << "previous attempt";
+        require(output.good(), "Cannot create temp collision fixture");
+    }
+
+    const auto temporary_collision = storage.persist(recorder, snapshot);
+    require(temporary_collision.error == EEXIST, "Existing temp was opened");
+    require(std::filesystem::exists(temporary), "Existing temp was removed");
+
+    // The same daemon-local ID on a different session produces a different
+    // filename even when the previous session left a .part orphan.
+    IncidentStorage restarted{directory.path()};
+    const auto next_session = restarted.persist(recorder, snapshot);
+    const auto next_bytes = verify_file(
+        directory,
+        IncidentCompletion{metadata, next_session}
+    );
+
+    require(next_session.filename != first.filename, "Session name collision");
+    require(std::memcmp(bytes.data() + 32, next_bytes.data() + 32, 16) != 0,
+        "Restart reused session identifier");
+    require(std::memcmp(bytes.data() + 48, next_bytes.data() + 48, 16) == 0,
+        "Boot identifier changed within one boot");
+
+    recorder.release_incident(snapshot);
+}
+
+/// Exercise the largest legal 514-iovec write plan on a real file.
+void test_full_vector_plan()
+{
+    TestDirectory directory;
+    IncidentStorage storage{directory.path()};
+
+    // Default configuration reserves two full incident segments plus live history.
+    ChunkedFlightRecorder recorder;
+    IncidentSnapshot snapshot;
+    constexpr std::uint64_t segment_events =
+        incident_segment_capacity * records_per_chunk;
+
+    append_events(recorder, 0, segment_events);
+
+    IncidentMetadata metadata{
+        .id = 1,
+        .end_reason = CaptureEndReason::CapacityReached
+    };
+
+    require(recorder.begin_incident(snapshot, metadata), "Full plan admission failed");
+    append_events(recorder, segment_events, segment_events);
+    require(recorder.incident_capacity_reached(), "Full plan capacity not reached");
+
+    recorder.finish_incident_capture();
+    metadata.pre_event_count = snapshot.pre_history().event_count();
+    metadata.post_event_count = snapshot.post_history().event_count();
+
+    require(snapshot.pre_history().chunks().size() == 256, "Wrong pre vector count");
+    require(snapshot.post_history().chunks().size() == 256, "Wrong post vector count");
+
+    recorder.seal_incident(snapshot, metadata);
+
+    const auto result = storage.persist(recorder, snapshot);
+    require(result.succeeded(), "Maximum incident write failed");
+    require(result.events == 2 * segment_events, "Wrong full-plan record count");
+    require(result.file_bytes_written == 134'217'904, "Wrong maximum file size");
+    require(std::filesystem::file_size(directory.file(result))
+        == result.file_bytes_written, "Maximum file truncated");
+
+    // Inspect the segment boundary without allocating a second 128 MiB buffer.
+    std::ifstream input{directory.file(result), std::ios::binary};
+    require(input.is_open(), "Cannot open maximum incident");
+
+    input.seekg(static_cast<std::streamoff>(160 + segment_events * 64));
+    std::array<char, 64> record{};
+    input.read(record.data(), static_cast<std::streamsize>(record.size()));
+
+    const auto expected = make_event(segment_events);
+    require(input.good() && std::memcmp(record.data(), &expected, 64) == 0,
+        "Maximum file segment boundary corrupt");
+
+    input.seekg(-16, std::ios::end);
+    std::array<char, 16> trailer{};
+    input.read(trailer.data(), static_cast<std::streamsize>(trailer.size()));
+    require(input.good() && std::memcmp(trailer.data(), "TMACHEND", 8) == 0,
+        "Maximum file trailer missing");
+    require(read_le(trailer, 8, 4) == result.checksum, "Maximum file CRC missing");
+
+    recorder.release_incident(snapshot);
+    const auto stats = recorder.statistics();
+    require(stats.dropped == 0
+        && stats.pool_available + stats.history_chunks == stats.pool_capacity,
+        "Full plan failed to recycle pins");
+}
+
 } // namespace
 
 /// Run all lifecycle scenarios without requiring kernel BPF access.
@@ -446,6 +993,12 @@ int main()
     test_capacity(false);
     test_capacity(true);
     test_admission_rollback();
+    test_crc32c();
+    test_directory_validation();
+    test_short_write_failure();
+    test_name_collision();
+    test_unconfirmed_publication();
+    test_full_vector_plan();
 
     std::puts("Incident controller tests passed");
 

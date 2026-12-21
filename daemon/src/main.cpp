@@ -43,6 +43,8 @@ using timemachine::IncidentMetadata;
 using timemachine::IncidentTrigger;
 using timemachine::TriggerReason;
 using timemachine::StorageWorker;
+using timemachine::IncidentStorage;
+using timemachine::StorageStatus;
 
 /// Signal handlers only set flags; recorder and I/O operations run outside handlers.
 volatile std::sig_atomic_t stop_requested = 0;
@@ -402,6 +404,21 @@ void print_incident_published(const IncidentMetadata& metadata) noexcept
     std::fflush(stdout);
 }
 
+/// Distinguish a visible but unconfirmed file from a durable commit.
+const char* storage_status_name(StorageStatus status) noexcept
+{
+    switch (status) {
+    case StorageStatus::NotPublished:
+        return "not-published";
+    case StorageStatus::PublishedUnconfirmed:
+        return "published-unconfirmed";
+    case StorageStatus::Durable:
+        return "durable";
+    }
+
+    return "unknown";
+}
+
 /// Acknowledge a ready result; report failure without abandoning live recording.
 bool complete_incident(
     IncidentController& incidents,
@@ -416,21 +433,26 @@ bool complete_incident(
 
     const auto& result = completion->result;
 
-    // Storage currently validates and checksums; no file is persisted yet.
+    // The basename refers to the directory opened before BPF attachment.
     std::printf(
         "Incident worker finished: id=%" PRIu64 " "
         "events=%" PRIu64 " bytes=%" PRIu64 " "
-        "checksum=%016" PRIx64 " error=%d\n",
+        "file_bytes=%" PRIu64 " crc32c=%08" PRIx32 " "
+        "status=%s error=%d cleanup_error=%d file=%s\n",
         completion->metadata.id,
         result.events,
         result.bytes,
+        result.file_bytes_written,
         result.checksum,
-        result.error
+        storage_status_name(result.status),
+        result.error,
+        result.cleanup_error,
+        result.filename[0] != '\0' ? result.filename.data() : "-"
     );
 
     std::fflush(stdout);
 
-    return result.error == 0;
+    return result.succeeded();
 }
 
 /// Expose policy rejections separately from transport and recorder loss.
@@ -474,31 +496,37 @@ int main(int argc, char** argv)
     };
     
     Mode mode = Mode::Record;
-    
-    if (argc > 2) {
+
+    // Persistent storage is enabled only in the chunked incident mode.
+    // The administrator provisions a private directory before startup.
+    const char* storage_directory = "/var/lib/timemachine/incidents";
+
+    const auto usage = [&]() noexcept {
         std::fprintf(
             stderr,
-            "Usage: %s [--chunked | --count-only | --print]\n",
+            "Usage: %s [--chunked [--storage-dir DIR] | --count-only | --print]\n",
             argv[0]
         );
-        return 1;
-    }
-    
-    if (argc == 2) {
+    };
+
+    if (argc > 1) {
         const std::string_view arg{argv[1]};
-    
-        if (arg == "--count-only") {
+
+        if (arg == "--count-only" && argc == 2) {
             mode = Mode::CountOnly;
-        } else if (arg == "--print") {
+        } else if (arg == "--print" && argc == 2) {
             mode = Mode::Print;
         } else if (arg == "--chunked") {
             mode = Mode::Chunked;
+
+            if (argc == 4 && std::string_view{argv[2]} == "--storage-dir") {
+                storage_directory = argv[3];
+            } else if (argc != 2) {
+                usage();
+                return 1;
+            }
         } else {
-            std::fprintf(
-                stderr,
-                "Usage: %s [--chunked | --count-only | --print]\n",
-                argv[0]
-            );
+            usage();
             return 1;
         }
     }
@@ -508,9 +536,23 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    /// Allocate selected recorder before attaching BPF producers.
+    // A configured RLIMIT_FSIZE must be reported as a write failure (EFBIG),
+    // not kill the daemon with SIGXFSZ during an incident.
+    if (mode == Mode::Chunked) {
+        struct sigaction action{};
+        action.sa_handler = SIG_IGN;
+
+        if (sigemptyset(&action.sa_mask) < 0
+            || sigaction(SIGXFSZ, &action, nullptr) < 0) {
+            std::perror("sigaction(SIGXFSZ)");
+            return 1;
+        }
+    }
+
+    /// Allocate selected recorder and open storage before attaching BPF producers.
     std::optional<FlightRecorder> recorder;
     std::optional<ChunkedFlightRecorder> chunked_recorder;
+    std::optional<IncidentStorage> incident_storage;
 
     ProcessCollector::EventCallback callback = nullptr;
     void* context = nullptr;
@@ -536,11 +578,12 @@ int main(int argc, char** argv)
 
     case Mode::Chunked:
         try {
+            incident_storage.emplace(storage_directory);
             chunked_recorder.emplace();
         } catch (const std::exception& error) {
             std::fprintf(
                 stderr,
-                "Chunked Recorder initialization: %s\n",
+                "Chunked Recorder / Storage initialization: %s\n",
                 error.what()
             );
     
@@ -600,7 +643,8 @@ int main(int argc, char** argv)
         try {
             storage.emplace(
                 *chunked_recorder,
-                incidents->mailbox()
+                incidents->mailbox(),
+                *incident_storage
             );
         } catch (const std::exception& error) {
             std::fprintf(
@@ -635,6 +679,10 @@ int main(int argc, char** argv)
         "Time Machine collector started (%s)\n",
         mode_name
     );
+
+    if (incident_storage) {
+        std::printf("Incident storage: %s\n", storage_directory);
+    }
 
     /// Readiness must be visible when stdout is redirected by benchmark scripts.
     std::fflush(stdout);
