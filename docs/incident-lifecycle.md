@@ -3,8 +3,8 @@
 # Incident capture and asynchronous validation
 
 The `--chunked` mode connects the existing eBPF process recorder to the
-userspace incident engine. `SIGUSR1` is the manual trigger for this
-iteration. The default capture policy retains available live history and
+userspace incident engine. `SIGUSR1` is the manual trigger; optional
+`--chunked --oom` enables the [OOM source](oom-trigger.md). The default capture policy retains available live history and
 up to 10 seconds of subsequent ingestion, followed by a 30-second cooldown
 measured from Collector-side observation of worker completion. These are
 policy defaults, not configurable command-line options yet.
@@ -14,6 +14,7 @@ policy defaults, not configurable command-line options yet.
 | Component | Responsibility |
 | --- | --- |
 | `ProcessCollector` | Read BPF ring records and call the existing append adapter. |
+| `OomCollector` | Consume a separate control ring at process-batch boundaries when enabled. |
 | `IncidentEngine` | Admit triggers, track deadlines, count outcomes and enforce cooldown. |
 | `IncidentController` | Coordinate the engine, recorder and mailbox at batch boundaries. |
 | `ChunkedFlightRecorder` | Seal chunks, maintain live history and retain/release incident pins. |
@@ -139,8 +140,9 @@ pins should be released: Pool available + History chunks = Pool capacity.
 
 ## Current limitations
 
-- No automatic OOM trigger, orphan recovery, disk retention policy or Rust
-  analyzer is integrated yet.
+- OOM victim marking is supported with explicit opt-in; no trigger queue,
+  orphan recovery or disk retention policy is integrated.
+- The [Rust analyzer](analyzer.md) reads published v1 incidents offline.
 - Storage is synchronous on the worker; slow or failed I/O extends the
   interval during which new incident triggers are rejected as busy.
 - Use a persistent local filesystem that supports RENAME_NOREPLACE and

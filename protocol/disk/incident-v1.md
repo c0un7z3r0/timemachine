@@ -52,7 +52,7 @@ Both segments may be empty: the smallest file is 176 bytes.
 | 128 | 8 | trigger_task_start_time_ns | Associated task start timestamp, or zero when unknown. |
 | 136 | 4 | trigger_tid | Kernel task ID, or zero when unknown. |
 | 140 | 4 | trigger_tgid | Kernel thread-group ID, or zero when unknown. |
-| 144 | 2 | trigger_reason | 1 manual; 2 out-of-memory (reserved for a future trigger source). |
+| 144 | 2 | trigger_reason | 1 manual; 2 out-of-memory victim marking. |
 | 146 | 1 | capture_end_reason | 1 deadline; 2 capacity; 3 shutdown. |
 | 147 | 13 | reserved | All zero. |
 
@@ -71,6 +71,13 @@ transport-loss counters and do not imply contiguous kernel timestamps.
 Version 1.0 does not serialize per-incident kernel or recorder loss
 counters: completeness with respect to actual kernel events is unknown
 from the file alone. The daemon still reports cumulative losses at shutdown.
+
+For an OOM incident, trigger_timestamp_ns is sampled at the kernel hook
+and accepted_at_ns is sampled by the userspace Collector at admission.
+The associated TID, TGID and task-start timestamp refer to the marked
+victim, not the task executing the OOM path. The trigger travels through
+a separate control ring; it is not itself a 64-byte process record.
+Only an admitted trigger is encoded in the header.
 
 Pre/post segmentation follows Collector ingestion order. A pre-record's
 kernel timestamp can be after the trigger timestamp, and a post-record's

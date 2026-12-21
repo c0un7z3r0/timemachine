@@ -8,6 +8,8 @@
  */
 
 #include "timemachine/incident/incident_controller.hpp"
+#include "timemachine/incident/oom_trigger_router.hpp"
+#include "timemachine/collector/oom_trigger.hpp"
 #include "timemachine/storage/storage_worker.hpp"
 #include "timemachine/storage/crc32c.hpp"
 
@@ -915,6 +917,119 @@ void test_name_collision()
     recorder.release_incident(snapshot);
 }
 
+/**
+ * @brief Exercise a decoded OOM notification through the actual capture pipeline.
+ *
+ * The fixture simulates a victim distinct from the caller and a delayed
+ * control delivery. Verify policy rejections, stop semantics, immutable
+ * trigger identity, header bytes and pin recycling without provoking OOM.
+ */
+void test_oom_trigger()
+{
+    ChunkedFlightRecorder recorder{history_chunks, pool_chunks};
+    IncidentController controller{recorder, policy};
+    OomTriggerRouter router{controller};
+    TestDirectory directory;
+    IncidentStorage storage{directory.path()};
+    StorageWorker worker{recorder, controller.mailbox(), storage};
+
+    // TID != TGID covers a non-leader victim. Start time identifies this task
+    // incarnation; it must not be replaced with a userspace lookup by PID.
+    tm_oom_event victim{
+        .timestamp_ns = 70,
+        .start_time_ns = 12,
+        .tid = 4321,
+        .tgid = 4300
+    };
+
+    // Exercise a deliberately unaligned input as well as invalid ABI sizes.
+    alignas(8) std::array<std::byte, sizeof(victim) + 1> bytes{};
+    std::memcpy(bytes.data() + 1, &victim, sizeof(victim));
+    const auto decoded = decode_oom_trigger(bytes.data() + 1, sizeof(victim));
+    require(decoded.has_value(), "Valid OOM notification rejected");
+    require(!decode_oom_trigger(bytes.data() + 1, sizeof(victim) - 1),
+        "Short OOM notification accepted");
+    require(!decode_oom_trigger(bytes.data(), sizeof(bytes)),
+        "Oversized OOM notification accepted");
+    require(!decode_oom_trigger(nullptr, sizeof(victim)),
+        "Null OOM notification accepted");
+
+    auto invalid = victim;
+    invalid.tid = 0;
+    require(!decode_oom_trigger(&invalid, sizeof(invalid)), "Zero victim TID accepted");
+    invalid = victim;
+    invalid.tgid = 0;
+    require(!decode_oom_trigger(&invalid, sizeof(invalid)), "Zero victim TGID accepted");
+
+    require(decoded->timestamp_ns == 70
+        && decoded->reason == TriggerReason::OutOfMemory
+        && decoded->task_start_time_ns == 12
+        && decoded->tid == 4321 && decoded->tgid == 4300,
+        "Victim identity was not preserved");
+
+    // A shutdown notification is counted separately and cannot change Idle.
+    require(!router.dispatch(*decoded, 95, true), "Shutdown admitted an OOM");
+    require(controller.state() == IncidentState::Idle, "Shutdown changed policy state");
+
+    // Kernel timestamps straddle the trigger in the opposite order from the
+    // ingestion split. The control ring does not define global event ordering.
+    append_events(recorder, 80, 2);
+    require(router.dispatch(*decoded, 100, false), "OOM admission failed");
+    require(controller.metadata().accepted_at_ns == 100
+        && controller.metadata().deadline_ns == 110,
+        "Deadline used kernel timestamp instead of admission clock");
+    require(!trigger(controller, 101), "Manual trigger replaced active OOM");
+
+    auto other = victim;
+    other.tid = 4322;
+    other.start_time_ns = 15;
+    const auto second = decode_oom_trigger(&other, sizeof(other));
+    require(second.has_value(), "Second OOM was malformed");
+    require(!router.dispatch(*second, 102, false), "Busy OOM admitted");
+    append_events(recorder, 60, 2);
+    require(!controller.advance(109), "OOM finalized early");
+    require(controller.advance(110), "OOM deadline did not publish");
+    require(!router.dispatch(*second, 111, false), "Persisting OOM admitted");
+
+    const auto completion = await_completion(controller, 120);
+    const auto persisted = verify_file(directory, completion);
+    require(read_le(persisted, 64, 8) == 70
+        && read_le(persisted, 72, 8) == 100
+        && read_le(persisted, 128, 8) == 12
+        && read_le(persisted, 136, 4) == 4321
+        && read_le(persisted, 140, 4) == 4300
+        && read_le(persisted, 144, 2) == 2,
+        "Persisted OOM header lost the original trigger");
+    require(read_le(persisted, 96, 8) == 2
+        && read_le(persisted, 104, 8) == 2,
+        "OOM segment counts are incorrect");
+    require(read_le(persisted, 160, 8) == 80
+        && read_le(persisted, 160 + 2 * 64, 8) == 60,
+        "OOM segment ordering was changed");
+    verify_recycled(recorder, controller);
+
+    require(!router.dispatch(*second, 149, false), "Cooldown OOM admitted");
+    require(router.dispatch(*second, 150, false), "OOM at cooldown expiry rejected");
+    require(controller.finish_on_shutdown(151), "Second OOM not finalized on shutdown");
+    const auto second_completion = await_completion(controller, 152);
+    require(second_completion.metadata.trigger.tid == 4322
+        && second_completion.metadata.end_reason == CaptureEndReason::Shutdown,
+        "Second OOM identity or shutdown reason was lost");
+    (void)verify_file(directory, second_completion);
+    verify_recycled(recorder, controller);
+
+    const auto routing = router.statistics();
+    const auto engine = controller.statistics();
+    require(routing.accepted == 2 && routing.rejected == 3
+        && routing.ignored_shutdown == 1, "Wrong OOM routing counts");
+    require(engine.triggers_received == 6 && engine.triggers_accepted == 2
+        && engine.rejected_busy == 3 && engine.rejected_cooldown == 1,
+        "Wrong shared policy accounting");
+
+    controller.mailbox().stop();
+    worker.join();
+}
+
 /// Exercise the largest legal 514-iovec write plan on a real file.
 void test_full_vector_plan()
 {
@@ -998,6 +1113,7 @@ int main()
     test_short_write_failure();
     test_name_collision();
     test_unconfirmed_publication();
+    test_oom_trigger();
     test_full_vector_plan();
 
     std::puts("Incident controller tests passed");

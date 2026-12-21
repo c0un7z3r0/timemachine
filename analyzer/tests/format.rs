@@ -3,7 +3,7 @@
 //! Malformed-input tests with independently encoded metadata and checksum.
 
 use std::io::Cursor;
-use timemachine::{Incident, ReadError, inspect_reader};
+use timemachine::{Incident, ReadError, TriggerReason, inspect_reader};
 
 /// Reference bitwise CRC, intentionally not shared with the optimized reader.
 fn crc32c(bytes: &[u8]) -> u32 {
@@ -165,4 +165,22 @@ fn streaming_blocks_and_signed_delta() {
         incident.events().next().unwrap().relative_ns(u64::MAX),
         -i128::from(u64::MAX)
     );
+}
+
+/// The activated OOM trigger uses the existing v1 fields, not a new disk ABI.
+#[test]
+fn oom_metadata() {
+    let mut bytes = golden();
+    bytes[128..136].copy_from_slice(&12u64.to_le_bytes());
+    bytes[136..140].copy_from_slice(&4321u32.to_le_bytes());
+    bytes[140..144].copy_from_slice(&4300u32.to_le_bytes());
+    bytes[144..146].copy_from_slice(&2u16.to_le_bytes());
+    reseal(&mut bytes);
+
+    let summary = verify(&bytes).unwrap();
+    let header = summary.header();
+    assert_eq!(header.trigger_reason, TriggerReason::OutOfMemory);
+    assert_eq!(header.trigger_task_start_time_ns, 12);
+    assert_eq!(header.trigger_tid, 4321);
+    assert_eq!(header.trigger_tgid, 4300);
 }

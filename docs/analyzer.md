@@ -125,7 +125,7 @@ top-level CMake configuration still has the daemon's normal dependencies.
 
 ## Next step
 
-After validating this reader on the target system, introduce an eBPF OOM
-trigger with explicit identity and loss semantics. The offline analyzer
-can then interpret an actual kernel-triggered incident using the same
-disk protocol.
+The [OOM source](oom-trigger.md) uses the already supported v1 OOM reason
+and victim identity fields. No parser layout change is needed. The next
+analysis step is correlating records by task identity, including PID reuse
+and exec-induced TID changes.

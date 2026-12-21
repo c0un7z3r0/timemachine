@@ -43,7 +43,7 @@ pub(crate) fn u64_at(bytes: &[u8], offset: usize) -> u64 {
 pub enum TriggerReason {
     /// A user requested capture.
     Manual,
-    /// Kernel out-of-memory trigger, reserved by the original v1 writer.
+    /// Kernel task marked as an out-of-memory victim.
     OutOfMemory,
 }
 

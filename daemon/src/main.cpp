@@ -3,12 +3,14 @@
 
 /** @file
  * Daemon entry point: select recorder mode, own collector lifecycle,
- * route manual signal triggers and coordinate worker shutdown.
+ * route manual and optional OOM triggers and coordinate worker shutdown.
  */
 
 #include "timemachine/incident/incident_controller.hpp"
 #include "timemachine/storage/storage_worker.hpp"
 #include "timemachine/collector/process_collector.hpp"
+#include "timemachine/collector/oom_collector.hpp"
+#include "timemachine/incident/oom_trigger_router.hpp"
 #include "timemachine/recorder/flight_recorder.hpp"
 #include "timemachine/recorder/chunked_flight_recorder.hpp"
 #include "process_event.h"
@@ -32,6 +34,10 @@ namespace {
 
 using timemachine::CollectorStatistics;
 using timemachine::ProcessCollector;
+using timemachine::OomCollector;
+using timemachine::OomCollectorStatistics;
+using timemachine::OomTriggerRouter;
+using timemachine::OomRoutingStatistics;
 
 using timemachine::FlightRecorder;
 using timemachine::RecorderStatistics;
@@ -371,6 +377,69 @@ std::uint64_t monotonic_now_ns() noexcept
         + static_cast<std::uint64_t>(now.tv_nsec);
 }
 
+/// Rare control-path callback; invoked only between process event batches.
+/// Log after consume() returns so the borrowed ring record is released first.
+void route_oom_trigger(void* context, const IncidentTrigger& trigger) noexcept
+{
+    auto& router = *static_cast<OomTriggerRouter*>(context);
+    const bool stopping = stop_requested != 0;
+    (void)router.dispatch(trigger, stopping ? 0 : monotonic_now_ns(), stopping);
+}
+
+/// Use one admission diagnostic for both sources; kernel and admission clocks
+/// remain distinct. The trigger identifiers identify the victim for OOM.
+void print_incident_accepted(const IncidentMetadata& metadata) noexcept
+{
+    const auto& trigger = metadata.trigger;
+
+    std::printf(
+        "Incident accepted: id=%" PRIu64 " deadline_ns=%" PRIu64 " "
+        "source=%s trigger_ns=%" PRIu64 " accepted_ns=%" PRIu64 " "
+        "tid=%" PRIu32 " tgid=%" PRIu32 " start_ns=%" PRIu64 "\n",
+        metadata.id,
+        metadata.deadline_ns,
+        trigger.reason == TriggerReason::OutOfMemory ? "oom" : "manual",
+        trigger.timestamp_ns,
+        metadata.accepted_at_ns,
+        trigger.tid,
+        trigger.tgid,
+        trigger.task_start_time_ns
+    );
+
+    std::fflush(stdout);
+}
+
+/// OOM transport and policy outcomes are not process-event loss counters.
+void print_oom_statistics(
+    const OomCollectorStatistics& transport,
+    const OomRoutingStatistics& routing
+) noexcept
+{
+    std::printf(
+        "\n=== OOM trigger statistics ===\n"
+        "Submitted        : %" PRIu64 "\n"
+        "Dropped          : %" PRIu64 "\n"
+        "Received         : %" PRIu64 "\n"
+        "Malformed        : %" PRIu64 "\n"
+        "Accepted         : %" PRIu64 "\n"
+        "Rejected         : %" PRIu64 "\n"
+        "Ignored shutdown : %" PRIu64 "\n",
+        transport.submitted,
+        transport.dropped,
+        transport.received,
+        transport.malformed,
+        routing.accepted,
+        routing.rejected,
+        routing.ignored_shutdown + transport.ignored_on_stop
+    );
+
+    if (transport.submitted != transport.received + transport.malformed
+        || transport.received != routing.accepted + routing.rejected
+            + routing.ignored_shutdown + transport.ignored_on_stop) {
+        std::fprintf(stderr, "Warning: OOM notification accounting mismatch\n");
+    }
+}
+
 /// Stable diagnostic names for capture termination, not a persistent ABI.
 const char* capture_end_name(CaptureEndReason reason) noexcept
 {
@@ -501,10 +570,13 @@ int main(int argc, char** argv)
     // The administrator provisions a private directory before startup.
     const char* storage_directory = "/var/lib/timemachine/incidents";
 
+    // Keep previous benchmark and manual modes unchanged by default.
+    bool oom_enabled = false;
+
     const auto usage = [&]() noexcept {
         std::fprintf(
             stderr,
-            "Usage: %s [--chunked [--storage-dir DIR] | --count-only | --print]\n",
+            "Usage: %s [--chunked [--storage-dir DIR] [--oom] | --count-only | --print]\n",
             argv[0]
         );
     };
@@ -519,11 +591,23 @@ int main(int argc, char** argv)
         } else if (arg == "--chunked") {
             mode = Mode::Chunked;
 
-            if (argc == 4 && std::string_view{argv[2]} == "--storage-dir") {
-                storage_directory = argv[3];
-            } else if (argc != 2) {
-                usage();
-                return 1;
+            // Accept the two chunked-only options in either order; reject
+            // duplicates and missing values rather than silently overriding.
+            bool storage_specified = false;
+
+            for (int i = 2; i < argc; ++i) {
+                const std::string_view option{argv[i]};
+
+                if (option == "--oom" && !oom_enabled) {
+                    oom_enabled = true;
+                } else if (option == "--storage-dir" && !storage_specified
+                    && i + 1 < argc && !std::string_view{argv[i + 1]}.starts_with("--")) {
+                    storage_directory = argv[++i];
+                    storage_specified = true;
+                } else {
+                    usage();
+                    return 1;
+                }
             }
         } else {
             usage();
@@ -611,6 +695,21 @@ int main(int argc, char** argv)
         incidents.emplace(*chunked_recorder);
     }
 
+    // Context is immovable and outlives the optional OOM collector.
+    // Allocate before attaching any producer; no OOM resources in baseline modes.
+    std::optional<OomTriggerRouter> oom_router;
+    std::optional<OomCollector> oom_collector;
+
+    if (oom_enabled) {
+        try {
+            oom_router.emplace(*incidents);
+            oom_collector.emplace(&route_oom_trigger, &oom_router.value());
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "OOM Collector initialization: %s\n", error.what());
+            return 1;
+        }
+    }
+
     ProcessCollector collector{
         callback,
         context
@@ -669,6 +768,21 @@ int main(int argc, char** argv)
         }
     }
 
+    // Enable OOM only when the recorder, mailbox and storage worker are ready.
+    // If the explicitly requested BTF hook cannot load/attach, fail startup
+    // rather than advertise automatic incident capture that is not running.
+    if (oom_collector) {
+        const int oom_start = oom_collector->start();
+
+        if (oom_start < 0) {
+            print_error("OOM Collector start (tp_btf/mark_victim)", oom_start);
+            incidents->mailbox().stop();
+            storage->join();
+            (void)collector.stop();
+            return 1;
+        }
+    }
+
     const char* mode_name =
         mode == Mode::Record    ? "record" :
         mode == Mode::Chunked   ? "chunked" :
@@ -684,6 +798,10 @@ int main(int argc, char** argv)
         std::printf("Incident storage: %s\n", storage_directory);
     }
 
+    if (oom_collector) {
+        std::puts("OOM trigger enabled: tp_btf/mark_victim");
+    }
+
     /// Readiness must be visible when stdout is redirected by benchmark scripts.
     std::fflush(stdout);
 
@@ -696,6 +814,8 @@ int main(int argc, char** argv)
     constexpr auto incident_batch_records = timemachine::records_per_chunk;
 
     while (!stop_requested) {
+        bool oom_backlog = false;
+
         if (incidents) {
             const auto now_ns = monotonic_now_ns();
 
@@ -707,7 +827,28 @@ int main(int argc, char** argv)
                 print_incident_published(incidents->metadata());
             }
 
-            if (take_incident_request()) {
+            // Check the separate control ring first. Pending OOM notifications
+            // take precedence over a coalesced manual signal at this boundary;
+            // both still use the same busy/cooldown policy.
+            if (oom_collector && !stop_requested) {
+                const auto before = oom_router->statistics().accepted;
+                const int consumed = oom_collector->consume();
+
+                // At most one incident can be admitted without advance/complete.
+                if (oom_router->statistics().accepted != before) {
+                    print_incident_accepted(incidents->metadata());
+                }
+
+                if (consumed < 0) {
+                    print_error("OOM Collector consume", consumed);
+                    success = false;
+                    break;
+                }
+
+                oom_backlog = consumed == static_cast<int>(OomCollector::batch_limit);
+            }
+
+            if (!stop_requested && take_incident_request()) {
                 // A manual trigger marks ingestion time, not signal delivery
                 // time or the kernel timestamp of a particular event.
                 const auto trigger_ns = monotonic_now_ns();
@@ -719,15 +860,7 @@ int main(int argc, char** argv)
                         },
                         trigger_ns
                     )) {
-                    const auto& metadata = incidents->metadata();
-
-                    std::printf(
-                        "Incident accepted: id=%" PRIu64 " "
-                        "deadline_ns=%" PRIu64 "\n",
-                        metadata.id,
-                        metadata.deadline_ns
-                    );
-                    std::fflush(stdout);
+                    print_incident_accepted(incidents->metadata());
                 } else {
                     std::fprintf(stderr, "Incident request rejected\n");
                 }
@@ -742,7 +875,9 @@ int main(int argc, char** argv)
 
         const int result = incidents
             ? collector.poll_bounded(
-                incident_poll_timeout_ms,
+                // Retain a bounded process batch but avoid sleeping when
+                // the OOM ring may still contain control notifications.
+                oom_backlog ? 0 : incident_poll_timeout_ms,
                 incident_batch_records
             )
             : collector.poll(250);
@@ -751,6 +886,16 @@ int main(int argc, char** argv)
             print_error("Collector poll", result);
             success = false;
             break;
+        }
+    }
+
+    // Stop the control source first. Notifications drained after detach
+    // are accounted but cannot create new captures during shutdown.
+    if (oom_collector) {
+        const int oom_stop = oom_collector->stop();
+        if (oom_stop < 0) {
+            print_error("OOM Collector stop", oom_stop);
+            success = false;
         }
     }
 
@@ -786,6 +931,18 @@ int main(int argc, char** argv)
         storage->join();
 
         print_incident_statistics(*incidents);
+    }
+
+    if (oom_collector) {
+        OomCollectorStatistics oom_stats{};
+        const int result = oom_collector->statistics(oom_stats);
+
+        if (result < 0) {
+            print_error("OOM Collector statistics", result);
+            success = false;
+        } else {
+            print_oom_statistics(oom_stats, oom_router->statistics());
+        }
     }
 
     CollectorStatistics stats{};

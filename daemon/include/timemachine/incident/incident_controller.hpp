@@ -23,8 +23,10 @@ struct IncidentCompletion {
 /**
  * @brief Connect the single-writer engine, recorder and single-slot mailbox.
  *
- * The Collector calls all methods between event batches, never from the
- * event callback. Only the Storage Worker may consume/complete the mailbox.
+ * The Collector calls all methods between process-event batches, never from
+ * the process callback. The separate OOM control-ring callback may admit a
+ * trigger synchronously at such a boundary. Only the Storage Worker may
+ * consume/complete the mailbox.
  * The controller owns the immovable descriptor; recorder and controller
  * must outlive the worker. Before destruction, finalize any active capture,
  * acknowledge completion, stop the mailbox and join the worker.

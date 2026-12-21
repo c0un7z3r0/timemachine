@@ -8,12 +8,19 @@ add_bpf_skeleton(
     "${PROJECT_SOURCE_DIR}/bpf/probes/process.bpf.c"
 )
 
+# Separate skeleton is opened only for an explicitly enabled OOM source.
+add_bpf_skeleton(
+    oom
+    "${PROJECT_SOURCE_DIR}/bpf/probes/oom.bpf.c"
+)
+
 add_executable(
     timemachined
     src/recorder/flight_recorder.cpp
     src/recorder/chunk_pool.cpp
     src/recorder/chunked_flight_recorder.cpp
     src/collector/process_collector.cpp
+    src/collector/oom_collector.cpp
     src/storage/storage_worker.cpp
     src/storage/incident_storage.cpp
     src/storage/crc32c.cpp
@@ -25,6 +32,7 @@ add_executable(
 add_dependencies(
     timemachined
     process_skeleton
+    oom_skeleton
 )
 
 target_include_directories(
