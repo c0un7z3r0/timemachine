@@ -83,23 +83,40 @@ impl Incident {
         &self.summary
     }
 
+    /// Borrow a record by its zero-based payload index, independent of sequence.
+    ///
+    /// The checked range is constant-time and does not allocate or copy bytes.
+    /// Reconstruction can order indices without modifying the verified payload.
+    pub fn event_at(&self, index: usize) -> Option<EventRef<'_>> {
+        let start = index.checked_mul(RECORD_SIZE)?;
+        let end = start.checked_add(RECORD_SIZE)?;
+        let bytes = self.payload.get(start..end)?;
+        Some(self.event_ref(index, bytes))
+    }
+
     /// Iterate in ingestion order, borrowing records without allocation.
     pub fn events(&self) -> impl ExactSizeIterator<Item = EventRef<'_>> + '_ {
+        self.payload
+            .chunks_exact(RECORD_SIZE)
+            .enumerate()
+            .map(move |(index, bytes)| self.event_ref(index, bytes))
+    }
+
+    /// Derive the original sequence and ingestion segment for a proven record.
+    fn event_ref<'a>(&'a self, index: usize, bytes: &'a [u8]) -> EventRef<'a> {
         let header = self.summary.header();
-        self.payload.chunks_exact(RECORD_SIZE).enumerate().map(move |(index, bytes)| {
-            let index = index as u64;
-            let segment = if index < header.pre_event_count {
-                Segment::Pre
-            } else {
-                Segment::Post
-            };
-            // Header validation proved first_sequence + event_count fits u64.
-            EventRef::new(
-                header.first_sequence + index,
-                segment,
-                bytes.try_into().expect("exact record"),
-            )
-        })
+        let index = index as u64;
+        let segment = if index < header.pre_event_count {
+            Segment::Pre
+        } else {
+            Segment::Post
+        };
+        // Header validation proved first_sequence + event_count fits u64.
+        EventRef::new(
+            header.first_sequence + index,
+            segment,
+            bytes.try_into().expect("exact record"),
+        )
     }
 }
 

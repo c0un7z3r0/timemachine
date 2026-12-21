@@ -17,8 +17,14 @@ mod error;
 mod event;
 mod format;
 mod reader;
+mod reconstruction;
 
 pub use error::ReadError;
 pub use event::{EventKind, EventRef, Segment};
 pub use format::{CaptureEndReason, Header, TriggerReason};
 pub use reader::{Incident, Summary, inspect, inspect_reader};
+
+pub use reconstruction::{
+    EpochState, Reconstruction, ReconstructionStats, TaskEpoch, TaskId, TaskKey,
+    TriggerMatch, TriggerPosition, TriggerVictim, TreeEntry,
+};

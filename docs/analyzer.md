@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause -->
 
-# Offline analyzer: first iteration
+# Offline analyzer
 
 The Rust analyzer is a separate executable and reusable library. It consumes
 the existing [incident format v1.0](../protocol/disk/incident-v1.md), without
@@ -44,6 +44,9 @@ For a quick check without live capture, use
   Filters combine with logical AND; repeated segment, TID, TGID and type
   options use the last value. `--type unknown` matches all unknown values.
   `--limit` and `--all` cannot be combined or repeated.
+- `tasks`, `tree`, and `victim`: [task reconstruction](process-reconstruction.md)
+  from the verified payload. These commands explicitly order observations by
+  sampled kernel timestamp and original sequence; the timeline does not.
 - Exit status 0 indicates success, 1 indicates read/validation/output error,
   2 indicates incorrect invocation. An early-terminated output pipe is
   handled as normal completion.
@@ -92,8 +95,9 @@ target-cpu=native build requirement. Throughput is not yet benchmarked.
   Owned events are decoded from the verified in-memory bytes, never by
   reopening the source path. Linux x86-64 path opening is nonblocking
   to avoid waiting on a FIFO before the regular-file check.
-- No process graph, automatic trigger, metrics reconstruction or multiple
-  incident merge yet.
+- Task reconstruction produces an evidence-based creator forest and OOM
+  candidates, not a complete process table. No metrics reconstruction or
+  multiple-incident merge yet.
 
 ## Cross-language compatibility test
 
@@ -117,15 +121,17 @@ bash scripts/test/incident_format_compat.sh \
     build/clang-release/daemon/tests/incident_fixture
 ```
 
-The script generates a new incident in a private temporary directory,
-runs the ignored integration test using the fresh file, then removes the
-temporary directory. The generator is single-threaded, preserves pinned
+The script generates both the original and a reconstruction incident in
+a private temporary directory, runs their ignored integration tests with
+the fresh files, then removes the temporary directory. The generator is single-threaded, preserves pinned
 chunk lifetimes, and does not require BPF attachment or privileges. The
 top-level CMake configuration still has the daemon's normal dependencies.
 
 ## Next step
 
 The [OOM source](oom-trigger.md) uses the already supported v1 OOM reason
-and victim identity fields. No parser layout change is needed. The next
-analysis step is correlating records by task identity, including PID reuse
-and exec-induced TID changes.
+and victim identity fields. [Process reconstruction](process-reconstruction.md)
+now correlates task observations and identifies candidate OOM victim epochs.
+Future iterations can extend the kernel ABI with stronger creator/group
+identity and loss evidence; do not retroactively label v1 candidates as
+definite relationships.

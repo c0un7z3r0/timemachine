@@ -54,3 +54,67 @@ fn invalid_arguments_and_temporary_path() {
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8(output.stderr).unwrap().contains("temporary .part"));
 }
+
+/// Run reconstruction commands against the production writer's second fixture.
+fn reconstruction_fixture(command: &str, options: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_timemachine"))
+        .arg(command)
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/reconstruction-v1.bin"
+        ))
+        .args(options)
+        .output()
+        .unwrap()
+}
+
+/// Filters do not change graph membership or IDs; limits constrain printing.
+#[test]
+fn tasks_filters_and_tree() {
+    let result = reconstruction_fixture("tasks", &["--tid", "200", "--limit", "2"]);
+    assert!(result.status.success());
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(text.contains("epochs=6 assigned=9 unknown=1 invalid=0 timestamp_regressions=2"));
+    assert!(text.contains("id=2 tid=200 tgid=200 start_ns=190 state=exit-observed"));
+    assert!(text.contains("id=5 tid=200 tgid=200 start_ns=190 state=exit-observed"));
+    assert!(text.contains("matching_epochs=3 shown=2"));
+    assert!(!text.contains("id=6 tid=200"));
+
+    let result = reconstruction_fixture("tree", &["--all"]);
+    assert!(result.status.success());
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(text.contains("depth=0 id=1"));
+    assert!(text.contains("depth=2 id=3"));
+    assert!(text.contains("depth=2 id=4"));
+    assert!(text.contains("depth=1 id=6"));
+    assert!(text.contains("depth=0 id=5"));
+    assert!(text.contains("tree=observed-creator-candidates"));
+}
+
+/// Both leader epochs are returned; neither a reused PID nor an unknown
+/// identity is substituted for the exact victim tuple.
+#[test]
+fn victim_candidates() {
+    let result = reconstruction_fixture("victim", &[]);
+    assert!(result.status.success());
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(text.contains("victim_tid=200 victim_tgid=200 victim_start_ns=190"));
+    assert!(text.contains("trigger_position=after-boundary id=2"));
+    assert!(text.contains("trigger_position=within-observations id=5"));
+    assert!(text.contains("exact_tuple_candidates=2 shown=2"));
+    assert!(!text.contains("id=6 tid=200"));
+
+    let manual = fixture("victim", &[]);
+    assert!(manual.status.success());
+    assert!(String::from_utf8(manual.stdout).unwrap().contains("victim=not-oom"));
+}
+
+/// Reject incompatible arguments without opening/processing the capture.
+#[test]
+fn invalid_reconstruction_arguments() {
+    assert_eq!(reconstruction_fixture("tree", &["--tid", "200"]).status.code(), Some(2));
+    assert_eq!(reconstruction_fixture("victim", &["--all", "--limit", "1"]).status.code(), Some(2));
+    let zero = reconstruction_fixture("tasks", &["--limit", "0"]);
+    assert!(zero.status.success());
+    assert!(String::from_utf8(zero.stdout).unwrap().contains("matching_epochs=6 shown=0"));
+}

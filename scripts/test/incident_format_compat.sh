@@ -25,3 +25,9 @@ name="$("$fixture_executable" "$directory")"
 TIMEMACHINE_CPP_FIXTURE="$directory/$name" \
     cargo test --manifest-path "$root/analyzer/Cargo.toml" --locked \
     --test cpp_fixture live_cpp_writer_fixture -- --ignored --exact
+
+# The second scenario exercises fork, de-thread exec, OOM identity and PID reuse.
+name="$("$fixture_executable" "$directory" --reconstruction)"
+TIMEMACHINE_RECONSTRUCTION_FIXTURE="$directory/$name" \
+    cargo test --manifest-path "$root/analyzer/Cargo.toml" --locked \
+    --test reconstruction live_cpp_reconstruction -- --ignored --exact
